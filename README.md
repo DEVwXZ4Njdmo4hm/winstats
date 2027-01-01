@@ -15,6 +15,7 @@ Originally written by Oleksandr Zhabotynskyi. Modified by Capri XXI. Licensed un
 - Added **↑** and **↓** for upload and download speeds, with upload first by default. **R** and **W** mark disk reads and writes.
 - Gave the right-click menu and its **Settings** submenu a WinUI 3 look with custom icons.
 - Added a process list to the **Network** card (**requires administrator privileges**). Set **Background sampling** (off by default) to **ON** to track per-process traffic while the card is closed, but doing so will incur some additional performance overhead.
+- Changed **Top processes** on every card to rank and display usage averaged over the last three samples.
 
 ## Requirements
 

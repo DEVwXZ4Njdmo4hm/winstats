@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, GetLastError, WIN32_ERROR};
 use windows::Win32::System::Diagnostics::Etw::*;
 use windows::core::{GUID, PCWSTR, PWSTR};
+use super::processes::RANK_SAMPLES;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Status {
@@ -124,6 +125,22 @@ impl Tally {
         self.recent = (!std::mem::take(&mut self.lost)).then_some((elapsed, counts));
     }
 
+    /// A partially filled background bucket may be useful for the first
+    /// preview, but the first ranked interval must start at the moment of open.
+    fn begin_foreground(&mut self, now: Instant) {
+        let Some(start) = self.started else { return };
+        let elapsed = now.saturating_duration_since(start);
+        let minimum = if self.counts.is_empty() { FIRST_IDLE } else { FIRST_TRAFFIC };
+        if elapsed >= minimum {
+            let counts = self.rotate(now);
+            self.recent = Some((elapsed, counts));
+        } else {
+            self.counts.clear();
+            self.started = Some(now);
+            self.waiting_for_flush = false;
+        }
+    }
+
     fn sample(&mut self, now: Instant, interval: Duration) -> Sample {
         let Some(start) = self.started else { return Sample::Pending(self.status) };
         let elapsed = now.saturating_duration_since(start);
@@ -142,10 +159,10 @@ impl Tally {
             if elapsed < minimum {
                 // The current bucket just rolled over. Show the previous one
                 // while this one fills, without counting any traffic twice.
-                if let Some((duration, counts)) = self.recent.take() {
+                if let Some((duration, counts)) = &self.recent {
                     self.status = Status::Ready;
                     self.waiting_for_flush = self.counts.is_empty();
-                    return Sample::Preview(duration, counts);
+                    return Sample::Preview(*duration, counts.clone());
                 }
                 return Sample::Pending(self.status);
             }
@@ -352,13 +369,53 @@ fn run(control: Arc<Mutex<Control>>) {
     }
 }
 
+/// Only two prior rates are needed for a three-sample mean. Store no names
+/// or process handles, and ask the next snapshot to revalidate quiet PIDs.
+#[derive(Default)]
+pub(super) struct History {
+    samples: usize,
+    rates: HashMap<(u32, i64), [(f64, f64); RANK_SAMPLES - 1]>,
+}
+
+impl History {
+    pub(super) fn is_empty(&self) -> bool {
+        self.rates.is_empty()
+    }
+
+    pub(super) fn contains(&self, key: (u32, i64)) -> bool {
+        self.rates.contains_key(&key)
+    }
+
+    fn average(&mut self, rows: &mut [super::processes::ProcInfo]) {
+        self.samples = (self.samples + 1).min(RANK_SAMPLES);
+        let mut next = HashMap::with_capacity(rows.len());
+        for p in rows {
+            let key = p.identity();
+            let raw = (p.net_rx, p.net_tx);
+            let mut past = self.rates.get(&key).copied().unwrap_or_default();
+            for (rx, tx) in past {
+                p.net_rx += rx;
+                p.net_tx += tx;
+            }
+            p.net_rx /= self.samples as f64;
+            p.net_tx /= self.samples as f64;
+            past.rotate_right(1);
+            past[0] = raw;
+            if past.iter().any(|&(rx, tx)| rx > 0.0 || tx > 0.0) {
+                next.insert(key, past);
+            }
+        }
+        self.rates = next;
+    }
+}
+
 #[derive(Default)]
 pub struct Monitor {
     mode: Mode,
     control: Arc<Mutex<Control>>,
     worker: Option<JoinHandle<()>>,
     current: Option<Feed>,
-    previous: Option<(Duration, Counts)>,
+    history: History,
     rows: Vec<super::processes::ProcInfo>,
 }
 
@@ -384,14 +441,17 @@ impl Monitor {
         }) {
             self.set_active(false);
         }
+        let warm = self.mode == Mode::Background;
         self.mode = mode;
         self.set_active(mode != Mode::Off);
-        self.previous = None;
+        self.history = History::default();
         self.rows.clear();
-        if mode == Mode::Background && let Some(feed) = &self.current {
+        if let Some(feed) = &self.current {
             let mut tally = feed.lock().unwrap();
-            if tally.started.is_some() {
+            if mode == Mode::Background && tally.started.is_some() {
                 tally.status = Status::Collecting;
+            } else if warm && mode == Mode::Visible {
+                tally.begin_foreground(Instant::now());
             }
         }
         true
@@ -449,7 +509,7 @@ impl Monitor {
         if active == self.active() {
             return;
         }
-        self.previous = None;
+        self.history = History::default();
         self.rows = Vec::new();
         self.current = active.then(Feed::default);
         let mut state = self.control.lock().unwrap();
@@ -478,56 +538,42 @@ impl Monitor {
         let sample = feed.lock().unwrap().sample(Instant::now(), interval);
         let was_empty = data.top_net.is_empty();
         let old_status = data.net_process_status;
-        let (mut elapsed, mut counts) = match sample {
+        let (elapsed, counts, complete) = match sample {
             Sample::Pending(status) => {
                 if status == Status::Ready {
                     return false;
                 }
                 data.net_process_status = status;
-                self.previous = None;
+                self.history = History::default();
                 self.rows.clear();
                 data.top_net.clear();
                 return status != old_status || !was_empty;
             }
-            Sample::Preview(elapsed, counts) => {
-                self.publish(counts, elapsed, procs, data);
-                return true;
-            }
-            Sample::Interval(elapsed, counts) => (elapsed, counts),
+            Sample::Preview(elapsed, counts) => (elapsed, counts, false),
+            Sample::Interval(elapsed, counts) => (elapsed, counts, true),
         };
-        // Sparse real-time ETW buffers flush once a second. At the 500 ms
-        // setting, use a rolling pair of buckets to avoid alternating spikes.
-        if elapsed < Duration::from_millis(950) {
-            let last = self.previous.replace((elapsed, counts.clone()));
-            if let Some((duration, old)) = last {
-                elapsed += duration;
-                for (pid, traffic) in old {
-                    counts.entry(pid).or_default().add(traffic);
-                }
-            } else if counts.is_empty() && data.net_process_status == Status::Ready {
-                // A long first sample can be followed by one empty half-second.
-                // Keep the result until we have a full pair of short buckets.
-                return false;
-            }
-        } else {
-            self.previous = None;
-        }
-        self.publish(counts, elapsed, procs, data);
+        self.publish(counts, elapsed, complete, procs, data);
         data.net_process_status != old_status || !was_empty || !data.top_net.is_empty()
     }
 
     fn publish(
-        &mut self, counts: Counts, elapsed: Duration, procs: &mut super::processes::Processes, data: &mut super::MetricsData,
+        &mut self, counts: Counts, elapsed: Duration, complete: bool,
+        procs: &mut super::processes::Processes, data: &mut super::MetricsData,
     ) {
-        match procs.network_rows(&counts, elapsed.as_secs_f64()) {
-            Some(rows) => {
+        match procs.network_rows(&counts, elapsed.as_secs_f64(), &self.history) {
+            Some(mut rows) => {
+                // Previews overlap a later interval or belong to an earlier
+                // session. Only disjoint foreground intervals enter the mean.
+                if complete {
+                    self.history.average(&mut rows);
+                }
                 self.rows = rows;
                 data.net_process_status = Status::Ready;
                 self.filter(procs, data);
                 // Move the resolved bucket back for quick close/reopen without
                 // keeping any process names once the card closes. Dropping
                 // the feed when background sampling is off drops this too.
-                if let Some(feed) = &self.current {
+                if complete && let Some(feed) = &self.current {
                     let mut tally = feed.lock().unwrap();
                     if tally.status == Status::Ready {
                         tally.recent = Some((elapsed, counts));
@@ -535,6 +581,10 @@ impl Monitor {
                 }
             }
             None => {
+                self.history = History::default();
+                if let Some(feed) = &self.current {
+                    feed.lock().unwrap().recent = None;
+                }
                 self.rows.clear();
                 data.top_net.clear();
                 data.net_process_status = Status::Unavailable;
@@ -663,6 +713,7 @@ mod tests {
         assert!(Arc::ptr_eq(&feed, monitor.current.as_ref().unwrap()));
         monitor.update(1000, &mut procs, &mut data);
         assert_eq!(data.net_process_status, Status::Ready);
+        assert_eq!(monitor.history.samples, 0);
         assert_eq!(data.top_net[0].pid, pid);
         assert!((0.0..=2000.0).contains(&data.top_net[0].net_tx));
         assert!(monitor.next_delay_ms(1000, Status::Ready).unwrap() <= 1000);
@@ -672,7 +723,10 @@ mod tests {
         monitor.update(1000, &mut procs, &mut data);
         assert_eq!(data.top_net[0].net_tx, 0.0);
         assert!(data.top_net[0].net_rx > 0.0);
+        assert_eq!(monitor.history.samples, 1);
         assert!(monitor.set_mode(Mode::Background));
+        assert_eq!(monitor.history.samples, 0);
+        assert!(monitor.history.is_empty());
         assert!(monitor.rows.is_empty());
         assert!(Arc::ptr_eq(&feed, monitor.current.as_ref().unwrap()));
         // Simulate a quick reopen before the first full background interval.
@@ -686,6 +740,23 @@ mod tests {
         assert!(monitor.set_mode(Mode::Off));
         assert!(monitor.next_delay_ms(1000, Status::Collecting).is_none());
         assert!(monitor.current.is_none());
+    }
+
+    #[test]
+    fn an_open_background_bucket_is_previewed_but_not_part_of_the_first_interval() {
+        let start = Instant::now();
+        let mut tally = Tally { started: Some(start), ..Tally::default() };
+        tally.add(1, Traffic { tx: 500, first: 1, ..Traffic::default() });
+        let open = start + Duration::from_secs(2);
+        tally.begin_foreground(open);
+        let interval = Duration::from_secs(1);
+        let Sample::Preview(elapsed, counts) = tally.sample(open, interval) else { panic!("no warm preview") };
+        assert_eq!(elapsed, open - start);
+        assert_eq!(counts[&1].tx, 500);
+        tally.add(1, Traffic { rx: 100, first: 2, ..Traffic::default() });
+        let Sample::Interval(elapsed, counts) = tally.sample(open + interval, interval) else { panic!("no interval") };
+        assert_eq!(elapsed, interval);
+        assert_eq!((counts[&1].rx, counts[&1].tx), (100, 0));
     }
 
     #[test]
@@ -823,19 +894,77 @@ mod tests {
     }
 
     #[test]
-    fn half_second_ticks_do_not_erase_the_first_sparse_result() {
+    fn a_sparse_burst_decays_over_three_half_second_samples() {
         let feed = Feed::default();
         let mut monitor = Monitor::default();
         monitor.current = Some(feed.clone());
         let mut procs = Processes::new(1, 5);
         let mut data = MetricsData { top_n: 5, ..Default::default() };
         emit(&feed, TcpIpGuid, 10, 2, std::process::id(), 4096, 8);
-        for (elapsed, expected, repaint) in [(1050, 1, true), (500, 1, false), (500, 0, true)] {
+        let mut initial = 0.0;
+        for (elapsed, divisor) in [(1050, 1), (500, 2), (500, 3), (500, 0)] {
             feed.lock().unwrap().started = Some(Instant::now() - Duration::from_millis(elapsed));
-            assert_eq!(monitor.update(500, &mut procs, &mut data), repaint);
+            assert!(monitor.update(500, &mut procs, &mut data));
             assert_eq!(data.net_process_status, Status::Ready);
-            assert_eq!(data.top_net.len(), expected);
+            if divisor == 0 {
+                assert!(data.top_net.is_empty());
+                assert!(monitor.history.is_empty());
+            } else {
+                let tx = data.top_net[0].net_tx;
+                if divisor == 1 {
+                    assert!(tx > 0.0);
+                    initial = tx;
+                }
+                assert_eq!(tx, initial / f64::from(divisor));
+            }
         }
+    }
+
+    #[test]
+    fn averages_independent_rates_before_ranking_without_recounting_the_preview() {
+        let feed = Feed::default();
+        let mut monitor = Monitor::default();
+        monitor.current = Some(feed.clone());
+        let mut procs = Processes::new(1, 5);
+        let mut data = MetricsData { top_n: 5, ..Default::default() };
+        let pid = std::process::id();
+        let sample = |rx, tx| Counts::from([(pid, Traffic { rx, tx, first: i64::MAX })]);
+        feed.lock().unwrap().status = Status::Ready;
+        monitor.publish(sample(10, 0), FIRST_TRAFFIC, false, &mut procs, &mut data);
+        assert_eq!(data.top_net[0].net_rx, 20.0);
+        assert_eq!(monitor.history.samples, 0);
+        assert!(feed.lock().unwrap().recent.is_none());
+        for (seconds, rx, tx, expected) in [
+            (2, 60, 0, (30.0, 0.0)),
+            (1, 0, 90, (15.0, 45.0)),
+            (4, 240, 0, (30.0, 30.0)),
+            (2, 60, 60, (30.0, 40.0)),
+        ] {
+            let duration = Duration::from_secs(seconds);
+            monitor.publish(sample(rx, tx), duration, true, &mut procs, &mut data);
+            let p = &data.top_net[0];
+            assert_eq!((p.net_rx, p.net_tx), expected);
+            let tally = feed.lock().unwrap();
+            let (elapsed, raw) = tally.recent.as_ref().unwrap();
+            assert_eq!((*elapsed, raw[&pid].rx, raw[&pid].tx), (duration, rx, tx));
+        }
+    }
+
+    #[test]
+    fn rankings_keep_unranked_rates_but_drop_exited_and_reused_processes() {
+        let mut history = History::default();
+        let row = |pid, create_time, tx| ProcInfo {
+            pid, create_time, name: format!("app{pid}"), net_tx: tx, ..Default::default()
+        };
+        let mut first = [row(1, 1, 12.0), row(2, 2, 9.0), row(3, 3, 6.0)];
+        history.average(&mut first);
+        assert_eq!(ranked(&first, true, true, 1)[0].pid, 1);
+        let mut next = [row(1, 5, 6.0), row(2, 2, 0.0)];
+        history.average(&mut next);
+        assert_eq!(next[0].net_tx, 3.0);
+        assert_eq!(ranked(&next, true, true, 1)[0].pid, 2);
+        assert!(!history.contains((1, 1)));
+        assert!(!history.contains((3, 3)));
     }
 
     #[test]
@@ -860,7 +989,7 @@ mod tests {
         assert!((2000.0..=2048.0).contains(&row.net_tx));
         assert_eq!(row.net_tx, 2.0 * row.net_rx);
         let stale = Counts::from([(pid, Traffic { rx: 100, tx: 0, first: 1 })]);
-        assert!(procs.network_rows(&stale, 1.0).unwrap().is_empty());
+        assert!(procs.network_rows(&stale, 1.0, &monitor.history).unwrap().is_empty());
         emit(&feed, LOST_EVENT, 32, 0, 0, 0, 0);
         for expected in [Status::Unavailable, Status::Ready] {
             feed.lock().unwrap().started = Some(Instant::now() - Duration::from_secs(2));
@@ -881,10 +1010,13 @@ mod tests {
                 top_net: vec![ProcInfo::default()], top_mem: vec![ProcInfo::default()],
                 net_rx: 1024.0, net_tx: 256.0, ..Default::default()
             };
+            monitor.history.average(&mut [ProcInfo { pid: 1, create_time: 2, net_rx: 42.0, ..Default::default() }]);
             feed.lock().unwrap().status = failure(error);
             monitor.update(5000, &mut procs, &mut data);
             assert_eq!(data.net_process_status, Status::AccessDenied);
             assert!(data.top_net.is_empty());
+            assert!(monitor.history.is_empty());
+            assert_eq!(monitor.history.samples, 0);
             assert_eq!(data.top_mem.len(), 1);
             assert_eq!((data.net_rx, data.net_tx), (1024.0, 256.0));
         }
@@ -921,7 +1053,7 @@ mod tests {
             assert!(procs.update());
             let snapshot = start.elapsed();
             let start = Instant::now();
-            monitor.publish(counts.clone(), FIRST_TRAFFIC, &mut net, &mut data);
+            monitor.publish(counts.clone(), FIRST_TRAFFIC, true, &mut net, &mut data);
             let resolve = start.elapsed();
             assert_eq!(data.net_process_status, Status::Ready);
             if i >= 4 {

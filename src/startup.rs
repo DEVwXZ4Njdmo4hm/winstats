@@ -1,6 +1,7 @@
 //! Discover Windows logon entries when the menu opens. Only an explicit menu
 //! command may change them. The program itself keeps its asInvoker manifest.
 
+mod protection;
 mod shortcuts;
 mod task;
 
@@ -231,7 +232,11 @@ fn warning(path: &Path) -> String {
 }
 
 fn confirm_admin() -> Result<bool> {
-    let text = warning(&std::env::current_exe()?);
+    let path = std::env::current_exe()?;
+    if protection::protected(&path) {
+        return Ok(true);
+    }
+    let text = warning(&path);
     let style = MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND;
     Ok(unsafe { MessageBoxW(None, pcwstr(&wide(&text)), w!("winstats"), style) } == IDYES)
 }

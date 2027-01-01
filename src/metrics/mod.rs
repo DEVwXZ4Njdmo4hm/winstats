@@ -256,13 +256,6 @@ impl MetricsData {
     }
 }
 
-/// GPU counters and process identities from the same refresh.
-struct GpuProcesses {
-    load: std::collections::HashMap<(u32, u64), f32>,
-    mem: std::collections::HashMap<(u32, u64), (u64, u64)>,
-    names: std::sync::Arc<processes::ProcessNames>,
-}
-
 /// The local machine: Windows collectors plus the `MetricsData` they fill. Derefs to the data
 /// so drawing code takes `&MetricsData` and callers pass `&Metrics` unchanged.
 pub struct Metrics {
@@ -307,9 +300,8 @@ pub struct Metrics {
     vram_histories: std::collections::HashMap<u64, VecDeque<f32>>,
     /// the GPU process list by video memory instead of load
     gpu_by_vram: bool,
-    /// the last per-process GPU load and memory by adapter: another adapter chosen in the popup
-    /// gets its list at once
-    gpu_procs: Option<GpuProcesses>,
+    /// Recent GPU and NPU usage per adapter, independent of sorting and filters.
+    gpu_procs: processes::GpuHistory,
     /// which processes run a compute runtime that bypasses the GPU Engine counters
     hip: processes::HipCache,
 }
@@ -400,7 +392,7 @@ impl Metrics {
             gpu_histories: Default::default(),
             vram_histories: Default::default(),
             gpu_by_vram: false,
-            gpu_procs: None,
+            gpu_procs: Default::default(),
             hip: Default::default(),
         }
     }
@@ -454,8 +446,9 @@ impl Metrics {
             self.gpu_stats = gpustats::GpuStats::new(&luids).map(gpustats::GpuStatsWorker::start);
             self.data.gpu_available = self.gpu_stats.is_some();
         }
-        self.gpu_procs = None;
+        self.gpu_procs = Default::default();
         self.data.top_gpu.clear();
+        self.data.top_npu.clear();
         self.data.gpu = None;
         self.proc_at = None;
         let names: Vec<&str> = self.gpu_dev.adapters.iter().map(|a| a.name.as_str()).collect();
@@ -489,9 +482,7 @@ impl Metrics {
     pub fn set_top_n(&mut self, n: usize) {
         self.procs.top_n = n.max(1);
         self.data.top_n = self.procs.top_n;
-        if self.net_monitor.visible() {
-            self.net_monitor.filter(&self.procs, &mut self.data);
-        }
+        self.refresh_processes();
     }
 
     /// Read the controls now, on this thread (on opening, and right after a setting changed).
@@ -547,32 +538,44 @@ impl Metrics {
             return;
         }
         self.procs.reset();
-        self.procs.update();
+        self.gpu_procs = Default::default();
+        self.data.top_cpu.clear();
+        self.data.top_io.clear();
+        self.data.top_gpu.clear();
+        self.data.top_npu.clear();
+        self.data.top_mem.clear();
+        if self.procs.update() {
+            self.data.top_mem.clone_from(&self.procs.top_mem);
+            self.data.mem_processes = self.procs.mem_total;
+        }
         // the first sample has no rates yet: the next tick refreshes the lists at once
         self.proc_at = None;
         self.update_details(None, false);
     }
 
-    /// SYS / USER filter of the process lists; the next tick rebuilds them.
+    /// A filter change must not shorten the next process sampling interval.
     pub fn set_proc_filter(&mut self, system: bool, user: bool) {
         self.procs.show_system = system;
         self.procs.show_user = user;
-        self.proc_at = None;
     }
 
-    /// The GPU process list of the adapter the popup shows, from the last per-process readings.
+    /// Reuse the same three readings for adapter, filter and sort changes.
     fn rebuild_gpu_procs(&mut self) {
-        let Some(GpuProcesses { load, mem, names }) = &self.gpu_procs else { return };
         let filter = (self.procs.show_system, self.procs.show_user);
-        let luid = self.gpu_dev.primary().map(|a| a.luid);
-        self.data.top_gpu = processes::top_gpu(load, mem, names, filter, self.data.top_n, self.gpu_by_vram, luid);
+        let d = &mut self.data;
+        if self.gpu_details {
+            let luid = self.gpu_dev.primary().map(|a| a.luid);
+            d.top_gpu = self.gpu_procs.rank(&self.procs.names, filter, d.top_n, self.gpu_by_vram, |l| luid.is_none_or(|id| l == id));
+        }
+        if self.npu_details {
+            d.top_npu = self.gpu_procs.rank(&self.procs.names, filter, d.top_n, false, |l| d.npus.iter().any(|a| a.luid == l));
+        }
     }
 
-    /// Order of the GPU process list: by video memory or by load. The current list is re-sorted
-    /// at once; the next sample picks its top by the new order.
+    /// Apply the row limit after sorting all candidates by memory or load.
     pub fn set_gpu_by_vram(&mut self, by_vram: bool) {
         self.gpu_by_vram = by_vram;
-        processes::sort_gpu(&mut self.data.top_gpu, by_vram);
+        self.rebuild_gpu_procs();
     }
 
     /// Rebuild the process lists now (after a filter change), without a new chart sample.
@@ -581,16 +584,12 @@ impl Metrics {
             self.net_monitor.filter(&self.procs, &mut self.data);
             return;
         }
-        self.proc_at = None;
-        if !self.procs.update() {
-            return;
-        }
+        self.procs.rank();
         let d = &mut self.data;
-        d.top_cpu = self.procs.top_cpu.clone();
-        d.top_mem = self.procs.top_mem.clone();
-        d.top_io = self.procs.top_io.clone();
-        // the GPU list follows on the next tick
-        d.top_gpu.clear();
+        d.top_cpu.clone_from(&self.procs.top_cpu);
+        d.top_mem.clone_from(&self.procs.top_mem);
+        d.top_io.clone_from(&self.procs.top_io);
+        self.rebuild_gpu_procs();
     }
 
     /// The interfaces changed (adapter plugged / unplugged, link up / down): re-sample now
@@ -640,36 +639,21 @@ impl Metrics {
                 disk.iops = Some(*iops);
             }
         }
-        if self.gpu_details {
-            if procs_fresh {
-                let filter = (self.procs.show_system, self.procs.show_user);
-                let load = match (self.gpu_stats.as_mut(), self.pdh.as_ref()) {
-                    (Some(st), _) => Some(st.by_pid(self.procs.names.keys().cloned().collect())),
-                    (None, Some(p)) => Some(p.gpu_by_pid(gpu_samples)),
-                    _ => None,
-                };
-                if let Some(mut load) = load {
+        if procs_fresh && (self.gpu_details || self.npu_details) {
+            let load = match (self.gpu_stats.as_mut(), self.pdh.as_ref()) {
+                (Some(st), _) => Some(st.by_pid(self.procs.names.keys().copied().collect())),
+                (None, Some(p)) => Some(p.gpu_by_pid(gpu_samples)),
+                _ => None,
+            };
+            if let Some(mut load) = load {
+                if self.gpu_details {
                     processes::add_hidden_gpu_load(&mut load, &sample.gpu_proc_mem, &self.gpu_dev.hw_loads, &mut self.hip);
-                    // the list of the adapter the popup shows; kept for another one chosen there
-                    let luid = self.gpu_dev.primary().map(|a| a.luid);
-                    d.top_gpu = processes::top_gpu(&load, &sample.gpu_proc_mem, &self.procs.names, filter, d.top_n, self.gpu_by_vram, luid);
-                    self.gpu_procs = Some(GpuProcesses {
-                        load,
-                        mem: sample.gpu_proc_mem.clone(),
-                        names: std::sync::Arc::clone(&self.procs.names),
-                    });
                 }
-            }
-            self.gpu_dev.set_adapter_mem(&sample.gpu_adapter_mem);
-        }
-        if self.npu_details && procs_fresh {
-            if let Some(p) = self.pdh.as_ref() {
-                let filter = (self.procs.show_system, self.procs.show_user);
-                let npus = &d.npus;
-                d.top_npu = processes::top_gpu_in(&p.gpu_by_pid(gpu_samples), &sample.gpu_proc_mem, &self.procs.names, filter, d.top_n, false, |l| npus.iter().any(|a| a.luid == l));
+                self.gpu_procs.push(&load, &sample.gpu_proc_mem, &self.procs.names);
             }
         }
         if self.gpu_details {
+            self.gpu_dev.set_adapter_mem(&sample.gpu_adapter_mem);
             // DXGI usage wakes a sleeping Optimus GPU and takes hundreds of ms: only for the GPU
             // popup, and only where the adapter memory counters are missing
             if self.gpu_dev.primary().map_or(false, |a| a.dedicated_used.is_none()) {
@@ -692,6 +676,9 @@ impl Metrics {
                     disk.write_bps = w;
                 }
             }
+        }
+        if procs_fresh && (self.gpu_details || self.npu_details) {
+            self.rebuild_gpu_procs();
         }
     }
 
@@ -849,9 +836,9 @@ impl Metrics {
                 self.procs.update()
             };
             if procs_fresh {
-                d.top_cpu = self.procs.top_cpu.clone();
-                d.top_mem = self.procs.top_mem.clone();
-                d.top_io = self.procs.top_io.clone();
+                d.top_cpu.clone_from(&self.procs.top_cpu);
+                d.top_mem.clone_from(&self.procs.top_mem);
+                d.top_io.clone_from(&self.procs.top_io);
                 d.mem_processes = self.procs.mem_total;
             }
             unsafe {

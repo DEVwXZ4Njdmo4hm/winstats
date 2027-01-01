@@ -2,10 +2,12 @@
 //! Only sampled while the popup is open.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Instant;
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
 use windows::Win32::Foundation::{NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, STATUS_SUCCESS};
+
+/// Process tables average the last three samples before ranking applications.
+pub(super) const RANK_SAMPLES: usize = 3;
 
 #[repr(C)]
 struct UnicodeString {
@@ -113,9 +115,50 @@ impl SystemProcessInformation {
     }
 }
 
+#[derive(Default)]
+struct Mean {
+    values: [f64; RANK_SAMPLES],
+    len: usize,
+}
+
+impl Mean {
+    fn push(&mut self, value: f64) {
+        self.values.rotate_right(1);
+        self.values[0] = value;
+        self.len = (self.len + 1).min(RANK_SAMPLES);
+    }
+
+    fn value(&self) -> f64 {
+        self.values.iter().sum::<f64>() / self.len.max(1) as f64
+    }
+}
+
+#[derive(Default)]
 struct Previous {
     cpu_time: i64,
     disk: Option<DiskCounters>,
+    cpu: Mean,
+    mem: Mean,
+    io: Mean,
+}
+
+impl Previous {
+    // The opening snapshot is a baseline for rates, but a real memory sample.
+    // Missing or reset disk counters are not an idle interval.
+    fn sample(&mut self, cpu_time: i64, disk: Option<DiskCounters>, mem: u64, dt: f64, cores: usize) {
+        if self.mem.len > 0 && dt > 0.0 {
+            let cpu = cpu_time.saturating_sub(self.cpu_time) as f64 / 1e7 / dt / cores as f64;
+            self.cpu.push(cpu.clamp(0.0, 1.0));
+            if let Some(bytes) = disk.and_then(|now| now.delta(self.disk?)) {
+                self.io.push(bytes as f64 / dt);
+            } else {
+                self.io = Mean::default();
+            }
+        }
+        self.mem.push(mem as f64);
+        self.disk = disk;
+        self.cpu_time = cpu_time;
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -162,8 +205,8 @@ pub struct Processes {
     pub top_io: Vec<ProcInfo>,
     /// sum of every process's private working set, bytes
     pub mem_total: u64,
-    /// Shared with the last GPU reading so a later lookup cannot relabel a reused PID.
-    pub names: Arc<ProcessNames>,
+    /// Identities for this snapshot, including processes hidden by SYS / USER.
+    pub names: ProcessNames,
     /// which lists show system and user processes (the SYS / USER filter buttons)
     pub show_system: bool,
     pub show_user: bool,
@@ -225,7 +268,7 @@ impl Processes {
             top_mem: Vec::new(),
             top_io: Vec::new(),
             mem_total: 0,
-            names: Arc::default(),
+            names: ProcessNames::new(),
             show_system: true,
             show_user: true,
             owners: HashMap::new(),
@@ -235,6 +278,7 @@ impl Processes {
 
     pub fn reset(&mut self) {
         self.prev.clear();
+        self.names.clear();
         self.prev_at = None;
     }
 
@@ -256,10 +300,12 @@ impl Processes {
         None
     }
 
-    /// Resolve just the PIDs with traffic. A PID used by a different process
+    /// Resolve PIDs with current or recent traffic. A PID used by a different process
     /// earlier in the accounting window must not inherit that traffic.
-    pub(super) fn network_rows(&mut self, counts: &super::net_process::Counts, seconds: f64) -> Option<Vec<ProcInfo>> {
-        if counts.is_empty() {
+    pub(super) fn network_rows(
+        &mut self, counts: &super::net_process::Counts, seconds: f64, history: &super::net_process::History,
+    ) -> Option<Vec<ProcInfo>> {
+        if counts.is_empty() && history.is_empty() {
             return Some(Vec::new());
         }
         let len = self.query()?;
@@ -274,10 +320,11 @@ impl Processes {
             if let Some(&system) = self.owners.get(&key) {
                 owners.insert(key, system);
             }
-            let Some(c) = counts.get(&pid) else { continue };
-            if p.create_time <= 0 || p.create_time > c.first {
+            let c = counts.get(&pid);
+            if p.create_time <= 0 || (c.is_none() && !history.contains(key)) || c.is_some_and(|c| p.create_time > c.first) {
                 continue;
             }
+            let c = c.copied().unwrap_or_default();
             let name = p.image_name.decode(record).unwrap_or_else(|| format!("PID {pid}"));
             let system = *owners.entry(key).or_insert_with(|| is_system(pid, p.session_id, &self.my_sid));
             rows.push(ProcInfo {
@@ -300,106 +347,131 @@ impl Processes {
         let Some(snapshot) = len.and_then(|n| self.buf.get(..n)) else { return false };
         let now = Instant::now();
         let dt = self.prev_at.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(0.0);
-        let mut cur = HashMap::with_capacity(self.prev.len());
-        let mut all: Vec<ProcInfo> = Vec::new();
+        self.names.clear();
+        self.mem_total = 0;
         for (p, record) in process_headers(snapshot) {
             let pid = p.unique_process_id as u32;
+            if pid == 0 { continue; }
             let cpu_time = p.kernel_time.saturating_add(p.user_time);
-            let disk = p.disk_counters(record);
             let key = (pid, p.create_time);
-            let (cpu, io) = match (self.prev.get(&key), dt > 0.0) {
-                (Some(prev), true) => (
-                    (cpu_time.saturating_sub(prev.cpu_time) as f64 / 1e7 / dt / self.cores as f64).clamp(0.0, 1.0) as f32,
-                    disk.and_then(|now| now.delta(prev.disk?)).unwrap_or_default() as f64 / dt,
-                ),
-                _ => (0.0, 0.0),
-            };
-            cur.insert(key, Previous { cpu_time, disk });
-            if pid != 0 {
-                let name = p.image_name.decode(record).unwrap_or_else(|| "System".to_owned());
-                let system = match self.owners.get(&key) {
-                    Some(v) => *v,
-                    None => {
-                        let v = is_system(pid, p.session_id, &self.my_sid);
-                        self.owners.insert(key, v);
-                        v
-                    }
-                };
-                all.push(ProcInfo { pid, create_time: p.create_time, name, cpu, mem: p.working_set_private_size.max(0) as u64, io, system, ..Default::default() });
-            }
+            let mem = p.working_set_private_size.max(0) as u64;
+            self.mem_total += mem; // The memory breakdown still uses the current snapshot.
+            self.prev.entry(key).or_default().sample(cpu_time, p.disk_counters(record), mem, dt, self.cores);
+            let name = p.image_name.decode(record).unwrap_or_else(|| "System".to_owned());
+            let system = *self.owners.entry(key).or_insert_with(|| is_system(pid, p.session_id, &self.my_sid));
+            self.names.insert(pid, (name, system, p.create_time));
         }
-        // forget the owners of processes that are gone
-        self.owners.retain(|k, _| cur.contains_key(k));
-        self.prev = cur;
+        // A recycled PID starts with a new baseline, never its predecessor's rates.
+        self.prev.retain(|&(pid, created), _| self.names.get(&pid).is_some_and(|p| p.2 == created));
+        self.owners.retain(|k, _| self.prev.contains_key(k));
         self.prev_at = Some(now);
 
-        self.mem_total = all.iter().map(|p| p.mem).sum();
-        self.names = Arc::new(all.iter().map(|p| (p.pid, (p.name.clone(), p.system, p.create_time))).collect());
-        let (show_system, show_user) = (self.show_system, self.show_user);
-        all.retain(|p| if p.system { show_system } else { show_user });
-        // merge same-name processes (browser tabs etc.) into one row per app
-        let mut merged: HashMap<String, ProcInfo> = HashMap::new();
-        for p in all {
-            if let Some(e) = merged.get_mut(&p.name) {
-                e.cpu += p.cpu;
-                e.mem += p.mem;
-                e.io += p.io;
-            } else {
-                merged.insert(p.name.clone(), p);
+        self.rank();
+        true
+    }
+
+    /// Filtering or changing the row limit must not count as another sample.
+    pub(super) fn rank(&mut self) {
+        let mut merged = HashMap::new();
+        for (&pid, (name, system, created)) in self.names.iter() {
+            if (*system && !self.show_system) || (!*system && !self.show_user) { continue; }
+            let Some(recent) = self.prev.get(&(pid, *created)) else { continue };
+            let row = merged.entry(name).or_insert_with(|| ProcInfo {
+                pid, create_time: *created, name: name.clone(), system: *system, ..Default::default()
+            });
+            // Same-name processes share a row. Keep its representative stable.
+            if pid < row.pid {
+                (row.pid, row.create_time, row.system) = (pid, *created, *system);
             }
+            row.cpu += recent.cpu.value() as f32;
+            row.mem += recent.mem.value().round() as u64;
+            row.io += recent.io.value();
         }
         let n = self.top_n;
         let mut v: Vec<ProcInfo> = merged.into_values().collect();
-        v.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+        v.sort_unstable_by(|a, b| b.cpu.total_cmp(&a.cpu).then_with(|| a.name.cmp(&b.name)));
         self.top_cpu = v.iter().take(n).cloned().collect();
         v.sort_by_key(|p| std::cmp::Reverse(p.mem));
         self.top_mem = v.iter().take(n).cloned().collect();
-        v.sort_by(|a, b| b.io.partial_cmp(&a.io).unwrap_or(std::cmp::Ordering::Equal));
+        v.sort_by(|a, b| b.io.total_cmp(&a.io));
         self.top_io = v.iter().filter(|p| p.io > 0.0).take(n).cloned().collect();
-        true
     }
 }
 
-/// The GPU list of one adapter (`luid`; None: all of them): per-process load (busiest engine)
-/// and GPU memory on it, merged by image name like the other lists, busiest first (or the most
-/// video memory first, `by_vram`); processes without GPU work or memory there are left out.
-pub fn top_gpu(load: &HashMap<(u32, u64), f32>, mem: &HashMap<(u32, u64), (u64, u64)>, names: &ProcessNames, filter: (bool, bool), n: usize, by_vram: bool, luid: Option<u64>) -> Vec<ProcInfo> {
-    top_gpu_in(load, mem, names, filter, n, by_vram, |l| luid.is_none_or(|want| want == l))
+#[derive(Default)]
+struct GpuUsage {
+    created: i64,
+    load: [f32; RANK_SAMPLES],
+    memory: [u64; RANK_SAMPLES],
 }
 
-/// `top_gpu` over the adapters `mine` picks (the NPUs).
-pub fn top_gpu_in(load: &HashMap<(u32, u64), f32>, mem: &HashMap<(u32, u64), (u64, u64)>, names: &ProcessNames, filter: (bool, bool), n: usize, by_vram: bool, mine: impl Fn(u64) -> bool) -> Vec<ProcInfo> {
-    let mut per_pid: HashMap<u32, (f32, u64)> = HashMap::new();
-    for (&(pid, l), &g) in load {
-        if mine(l) {
-            let e = per_pid.entry(pid).or_default();
-            e.0 = e.0.max(g);
+/// Keep adapter counters separate so switching GPUs or sort order only
+/// recomputes the ranking. No process handles or old name tables are retained.
+#[derive(Default)]
+pub(super) struct GpuHistory {
+    entries: HashMap<(u32, u64), GpuUsage>,
+    samples: usize,
+    slot: usize,
+}
+
+impl GpuHistory {
+    pub(super) fn push(&mut self, load: &HashMap<(u32, u64), f32>, mem: &HashMap<(u32, u64), (u64, u64)>, names: &ProcessNames) {
+        let slot = self.slot;
+        self.slot = (slot + 1) % RANK_SAMPLES;
+        self.samples = (self.samples + 1).min(RANK_SAMPLES);
+        self.entries.retain(|&(pid, _), usage| {
+            usage.load[slot] = 0.0;
+            usage.memory[slot] = 0;
+            usage.created > 0 && names.get(&pid).is_some_and(|p| p.2 == usage.created)
+                && (usage.load.iter().any(|&v| v > 0.0) || usage.memory.iter().any(|&v| v > 0))
+        });
+        for (&key, &busy) in load {
+            if busy > 0.0 {
+                let usage = self.entries.entry(key).or_default();
+                usage.created = names.get(&key.0).map_or(0, |p| p.2);
+                usage.load[slot] = busy;
+            }
+        }
+        for (&key, &(dedicated, shared)) in mem {
+            let bytes = dedicated.saturating_add(shared);
+            if bytes > 0 {
+                let usage = self.entries.entry(key).or_default();
+                usage.created = names.get(&key.0).map_or(0, |p| p.2);
+                usage.memory[slot] = bytes;
+            }
         }
     }
-    for (&(pid, l), m) in mem {
-        if mine(l) {
-            per_pid.entry(pid).or_default().1 += m.0 + m.1;
+
+    pub(super) fn rank(&self, names: &ProcessNames, filter: (bool, bool), n: usize, by_vram: bool, mine: impl Fn(u64) -> bool) -> Vec<ProcInfo> {
+        let mut merged = HashMap::new();
+        for (&(pid, luid), usage) in &self.entries {
+            if !mine(luid) { continue; }
+            let (name, system, create_time) = names.get(&pid).cloned().unwrap_or_else(|| (format!("pid {pid}"), true, 0));
+            if create_time != usage.created || (system && !filter.0) || (!system && !filter.1) { continue; }
+            let (row, peaks) = merged.entry(name.clone()).or_insert_with(|| (
+                ProcInfo { pid, create_time, name, system, ..Default::default() }, [0f32; RANK_SAMPLES],
+            ));
+            if pid < row.pid {
+                (row.pid, row.create_time, row.system) = (pid, create_time, system);
+            }
+            // The busiest process can change every tick. Merge first, then
+            // average that app's peak load per tick, adding memory across PIDs.
+            for (peak, load) in peaks.iter_mut().zip(usage.load) {
+                *peak = peak.max(load);
+            }
+            for bytes in usage.memory {
+                row.vram = row.vram.saturating_add(bytes);
+            }
         }
+        let mut rows: Vec<_> = merged.into_values().map(|(mut row, peaks)| {
+            row.gpu = peaks.iter().sum::<f32>() / self.samples as f32;
+            row.vram /= self.samples as u64;
+            row
+        }).collect();
+        sort_gpu(&mut rows, by_vram);
+        rows.truncate(n);
+        rows
     }
-    let mut merged: HashMap<String, ProcInfo> = HashMap::new();
-    for (pid, (g, v)) in per_pid {
-        if g <= 0.0 && v == 0 {
-            continue;
-        }
-        // a process that is not in the last snapshot counts as a system one
-        let (name, system, create_time) = names.get(&pid).cloned().unwrap_or_else(|| (format!("pid {pid}"), true, 0));
-        if !(if system { filter.0 } else { filter.1 }) {
-            continue;
-        }
-        let e = merged.entry(name.clone()).or_insert(ProcInfo { pid, create_time, name, system, ..Default::default() });
-        // engines are shared: the app's load is its busiest process, memory adds up
-        e.gpu = e.gpu.max(g);
-        e.vram += v;
-    }
-    let mut v: Vec<ProcInfo> = merged.into_values().collect();
-    sort_gpu(&mut v, by_vram);
-    v.truncate(n);
-    v
 }
 
 /// Remembers which processes have a HIP runtime (ROCm on Windows) loaded: (has it, checked at).
@@ -474,11 +546,11 @@ pub fn add_hidden_gpu_load(load: &mut HashMap<(u32, u64), f32>, mem: &HashMap<(u
 
 /// GPU list order: the busiest first, or the most video memory first; the other one breaks ties.
 pub fn sort_gpu(v: &mut [ProcInfo], by_vram: bool) {
-    let load = |a: &ProcInfo, b: &ProcInfo| b.gpu.partial_cmp(&a.gpu).unwrap_or(std::cmp::Ordering::Equal);
+    let load = |a: &ProcInfo, b: &ProcInfo| b.gpu.total_cmp(&a.gpu);
     if by_vram {
-        v.sort_by(|a, b| b.vram.cmp(&a.vram).then(load(a, b)));
+        v.sort_unstable_by(|a, b| b.vram.cmp(&a.vram).then(load(a, b)).then_with(|| a.name.cmp(&b.name)));
     } else {
-        v.sort_by(|a, b| load(a, b).then(b.vram.cmp(&a.vram)));
+        v.sort_unstable_by(|a, b| load(a, b).then(b.vram.cmp(&a.vram)).then_with(|| a.name.cmp(&b.name)));
     }
 }
 
@@ -613,6 +685,75 @@ mod tests {
     }
 
     #[test]
+    fn averages_use_real_rate_intervals_and_expire_after_three_samples() {
+        let mut p = Previous::default();
+        let disk = |read| Some(DiskCounters { read, written: 0 });
+        p.sample(20_000_000, disk(100), 300, 0.0, 1);
+        assert_eq!(p.mem.value(), 300.0);
+        p.sample(29_000_000, disk(1000), 450, 1.0, 1);
+        assert_eq!((p.cpu.value(), p.io.value(), p.mem.value()), (0.9, 900.0, 375.0));
+        p.sample(35_000_000, disk(1000), 600, 2.0, 1);
+        assert_eq!(p.io.value(), 450.0);
+        p.sample(35_000_000, disk(1000), 0, 1.0, 1);
+        assert!((p.cpu.value() - 0.4).abs() < 1e-6);
+        assert_eq!((p.io.value(), p.mem.value()), (300.0, 350.0));
+        p.sample(38_000_000, disk(1000), 0, 1.0, 1);
+        assert!((p.cpu.value() - 0.2).abs() < 1e-6);
+        assert_eq!((p.io.value(), p.mem.value()), (0.0, 200.0));
+    }
+
+    #[test]
+    fn disk_ranking_averages_before_truncation_and_refiltering_does_not_consume_history() {
+        let mut procs = Processes::new(1, 8);
+        for pid in 1..=8 {
+            procs.names.insert(pid, (format!("app{pid}"), pid == 8, 1));
+            procs.prev.insert((pid, 1), Previous::default());
+        }
+        for active in [8, 3, 5, 8] {
+            for (&(pid, _), p) in &mut procs.prev {
+                let bytes = if pid > active { 0.0 } else if pid == 8 { 1200.0 } else { 100.0 };
+                p.io.push(bytes);
+            }
+            procs.rank();
+            assert_eq!(procs.top_io.len(), 8);
+            assert_eq!(procs.top_io[0].pid, 8);
+        }
+        assert_eq!(procs.top_io[0].io, 400.0);
+        procs.top_n = 1;
+        procs.show_system = false;
+        procs.rank();
+        assert_eq!(procs.top_io[0].io, 100.0);
+        procs.show_system = true;
+        procs.rank();
+        assert_eq!(procs.top_io[0].io, 400.0);
+        procs.reset();
+        procs.rank();
+        assert!(procs.top_io.is_empty());
+    }
+
+    #[test]
+    fn gpu_averages_each_app_peak_per_tick_and_keeps_adapters_separate() {
+        let mut names = HashMap::from([
+            (1, ("browser".into(), false, 10)), (2, ("browser".into(), false, 20)), (3, ("editor".into(), true, 30))
+        ]);
+        let mut history = GpuHistory::default();
+        let mem = HashMap::from([((1, 7), (150, 150)), ((2, 7), (300, 0)), ((3, 7), (1500, 0))]);
+        let load = HashMap::from([((1, 7), 0.9), ((3, 7), 0.6), ((1, 8), 0.3)]);
+        history.push(&load, &mem, &names);
+        history.push(&HashMap::from([((2, 7), 0.9)]), &HashMap::new(), &names);
+        history.push(&HashMap::new(), &HashMap::new(), &names);
+        let rank = |by_vram, luid| history.rank(&names, (true, true), 1, by_vram, |l| l == luid).remove(0);
+        let app = rank(false, 7);
+        assert_eq!((app.name.as_str(), app.vram), ("browser", 200));
+        assert!((app.gpu - 0.6).abs() < 1e-6);
+        assert_eq!(rank(true, 7).vram, 500);
+        assert!((rank(false, 8).gpu - 0.1).abs() < 1e-6);
+        names.get_mut(&2).unwrap().2 += 1;
+        history.push(&HashMap::new(), &HashMap::new(), &names);
+        assert!(history.rank(&names, (true, true), 8, false, |_| true).is_empty());
+    }
+
+    #[test]
     fn disk_rankings_never_mix_generic_io_missing_samples_or_reused_pids() {
         let mut procs = Processes::new(1, 5);
         let header = size_of::<SystemProcessInformation>();
@@ -661,11 +802,11 @@ mod tests {
         procs.buf[pid] = 4;
         procs.buf[created] = 1;
         assert!(procs.apply_snapshot(Some(len)));
-        let first = Arc::clone(&procs.names);
+        let first = procs.names.clone();
         let baseline = procs.prev_at;
         procs.buf[created] = 2;
         assert!(!procs.apply_snapshot(None));
-        assert!(Arc::ptr_eq(&first, &procs.names));
+        assert_eq!(first, procs.names);
         assert_eq!(procs.prev_at, baseline);
         assert!(procs.apply_snapshot(Some(len)));
         assert_eq!(first[&4].2, 1);
@@ -690,7 +831,9 @@ mod tests {
     fn gpu_rows_keep_their_representative_identity_and_reject_unknown_pids() {
         let names = HashMap::from([(1, ("app".into(), false, 100)), (2, ("app".into(), false, 200))]);
         let load = HashMap::from([((1, 7), 0.3), ((2, 7), 0.6), ((3, 7), 0.1)]);
-        let rows = top_gpu(&load, &HashMap::new(), &names, (true, true), 5, false, Some(7));
+        let mut history = GpuHistory::default();
+        history.push(&load, &HashMap::new(), &names);
+        let rows = history.rank(&names, (true, true), 5, false, |l| l == 7);
         assert_eq!(rows.len(), 2);
         assert!(matches!(rows[0].identity(), (1, 100) | (2, 200)));
         assert_eq!(rows[1].identity(), (3, 0));
