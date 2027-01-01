@@ -7,27 +7,26 @@ use std::collections::HashMap;
 use windows::Win32::System::Performance::*;
 
 pub struct Pdh {
-    query: isize,
-    disk_read: isize,
-    disk_write: isize,
-    gpu: Option<isize>,
+    query: PDH_HQUERY,
+    disk_read: PDH_HCOUNTER,
+    disk_write: PDH_HCOUNTER,
+    gpu: Option<PDH_HCOUNTER>,
     /// "GPU Adapter Memory(*)\Dedicated Usage": a handful of instances, cheap every tick
-    gpu_mem: Option<isize>,
+    gpu_mem: Option<PDH_HCOUNTER>,
     /// "GPU Adapter Memory(*)\Shared Usage": what an NPU works in
-    gpu_shared_mem: Option<isize>,
+    gpu_shared_mem: Option<PDH_HCOUNTER>,
     /// per-instance "PhysicalDisk(*)" counters for the popup
-    disk_read_all: Option<isize>,
-    disk_write_all: Option<isize>,
+    disk_read_all: Option<PDH_HCOUNTER>,
+    disk_write_all: Option<PDH_HCOUNTER>,
     /// "Processor Information(*)": current performance in % of the base clock, and the base clock
-    cpu_perf: Option<isize>,
-    cpu_base: Option<isize>,
+    cpu_perf: Option<PDH_HCOUNTER>,
+    cpu_base: Option<PDH_HCOUNTER>,
     pub disk_read_bps: f64,
     pub disk_write_bps: f64,
     /// Per adapter LUID: the busiest engine type in 0..1; empty when the GPU counters are
     /// unavailable (VMs, old drivers).
     pub gpu_loads: HashMap<u64, f32>,
-    /// Per adapter LUID and kind of engine: its load, 0..1. A kind seen once stays, at 0 while no
-    /// process has an engine of that kind open.
+    /// Seen engine kinds stay at zero when no process has that engine open.
     pub gpu_engines: HashMap<(u64, Engine), f32>,
     /// Per adapter LUID: dedicated memory in use, bytes. A sleeping laptop GPU holds none, and
     /// reading the counter does not wake it.
@@ -39,17 +38,22 @@ pub struct Pdh {
 impl Pdh {
     pub fn new() -> Option<Self> {
         unsafe {
-            let mut query = 0isize;
+            let mut query = PDH_HQUERY::default();
             if PdhOpenQueryW(None, 0, &mut query) != 0 {
                 return None;
             }
-            let add = |path: &str| -> Option<isize> {
-                let mut c = 0isize;
+            let add = |path: &str| -> Option<PDH_HCOUNTER> {
+                let mut c = PDH_HCOUNTER::default();
                 let p = wide(path);
                 if PdhAddEnglishCounterW(query, pcwstr(&p), 0, &mut c) == 0 { Some(c) } else { None }
             };
-            let disk_read = add(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec")?;
-            let disk_write = add(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec")?;
+            let (Some(disk_read), Some(disk_write)) = (
+                add(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec"),
+                add(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec"),
+            ) else {
+                PdhCloseQuery(query);
+                return None;
+            };
             let disk_read_all = add(r"\PhysicalDisk(*)\Disk Read Bytes/sec");
             let disk_write_all = add(r"\PhysicalDisk(*)\Disk Write Bytes/sec");
             let cpu_perf = add(r"\Processor Information(*)\% Processor Performance");
@@ -61,7 +65,11 @@ impl Pdh {
             let gpu_mem = add(r"\GPU Adapter Memory(*)\Dedicated Usage");
             let gpu_shared_mem = add(r"\GPU Adapter Memory(*)\Shared Usage");
             let _ = PdhCollectQueryData(query);
-            Some(Self { query, disk_read, disk_write, gpu, gpu_mem, gpu_shared_mem, disk_read_all, disk_write_all, cpu_perf, cpu_base, disk_read_bps: 0.0, disk_write_bps: 0.0, gpu_loads: HashMap::new(), gpu_engines: HashMap::new(), gpu_dedicated: HashMap::new(), gpu_shared: HashMap::new() })
+            Some(Self {
+                query, disk_read, disk_write, gpu, gpu_mem, gpu_shared_mem, disk_read_all, disk_write_all, cpu_perf, cpu_base,
+                disk_read_bps: 0.0, disk_write_bps: 0.0, gpu_loads: HashMap::new(), gpu_engines: HashMap::new(),
+                gpu_dedicated: HashMap::new(), gpu_shared: HashMap::new(),
+            })
         }
     }
 
@@ -70,25 +78,32 @@ impl Pdh {
     }
 
     /// Formatted values of an instance array counter as (instance name, value).
-    fn array(counter: isize) -> Vec<(String, f64)> {
-        unsafe {
-            let mut size = 0u32;
-            let mut count = 0u32;
-            let r = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, None);
-            if r != PDH_MORE_DATA || size == 0 {
-                return Vec::new();
-            }
-            let mut buf = vec![0u8; size as usize];
-            let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-            if PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, Some(items)) != 0 {
-                return Vec::new();
-            }
-            std::slice::from_raw_parts(items, count as usize)
-                .iter()
-                .filter(|it| it.FmtValue.CStatus == 0)
-                .map(|it| (it.szName.to_string().unwrap_or_default(), it.FmtValue.Anonymous.doubleValue))
-                .collect()
+    fn array(counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
+        Self::try_array(counter).unwrap_or_default()
+    }
+
+    /// A failed read must not clear the last GPU sample. PDH places its UTF-16
+    /// names after the items in the same buffer, sized in bytes.
+    fn try_array(counter: PDH_HCOUNTER) -> Option<Vec<(String, f64)>> {
+        let mut size = 0;
+        let mut count = 0;
+        let r = unsafe { PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, None) };
+        if r != PDH_MORE_DATA || size == 0 {
+            return None;
         }
+        let slots = (size as usize).div_ceil(size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>());
+        let mut buf = vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); slots];
+        // The typed allocation provides the alignment PDH requires, including on x64.
+        let r = unsafe { PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, Some(buf.as_mut_ptr())) };
+        if r != 0 {
+            return None;
+        }
+        let items = buf.get(..count as usize)?;
+        Some(items.iter()
+            .filter(|it| matches!(it.FmtValue.CStatus, PDH_CSTATUS_VALID_DATA | PDH_CSTATUS_NEW_DATA) && !it.szName.is_null())
+            // The buffer stays alive while we copy the names. PDH_FMT_DOUBLE selects doubleValue.
+            .map(|it| unsafe { (it.szName.to_string().unwrap_or_default(), it.FmtValue.Anonymous.doubleValue) })
+            .collect())
     }
 
     /// Per physical disk (PhysicalDriveN index) read and write bytes/s, from instances like "0 C:".
@@ -135,51 +150,29 @@ impl Pdh {
             .collect()
     }
 
-    fn value(counter: isize) -> Option<f64> {
+    fn value(counter: PDH_HCOUNTER) -> Option<f64> {
         let mut v = PDH_FMT_COUNTERVALUE::default();
         let r = unsafe { PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, None, &mut v) };
         if r == 0 { Some(unsafe { v.Anonymous.doubleValue }) } else { None }
     }
 
-    /// Task Manager style: utilisation in percent summed per (adapter LUID, engine type).
-    /// Instances look like "pid_1234_luid_0x00000000_0x0000D1C9_phys_0_eng_3_engtype_3D".
-    fn gpu_values(counter: isize) -> Option<HashMap<(u64, String), f64>> {
-        unsafe {
-            let mut size = 0u32;
-            let mut count = 0u32;
-            let r = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, None);
-            if r != PDH_MORE_DATA || size == 0 {
-                return None;
-            }
-            let mut buf = vec![0u8; size as usize];
-            let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-            let r = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &mut size, &mut count, Some(items));
-            if r != 0 {
-                return None;
-            }
-            let slice = std::slice::from_raw_parts(items, count as usize);
-            let mut per_type: HashMap<(u64, String), f64> = HashMap::new();
-            for it in slice {
-                if it.FmtValue.CStatus != 0 {
-                    continue;
-                }
-                let name = it.szName.to_string().unwrap_or_default();
-                let engtype = name.rsplit("engtype_").next().unwrap_or("").to_string();
-                *per_type.entry((luid_of(&name), engtype)).or_default() += it.FmtValue.Anonymous.doubleValue;
-            }
-            Some(per_type)
-        }
-    }
-
     /// GPU load per (process id, adapter LUID), Task Manager style: the busiest engine type of
     /// that process on that adapter. Uses the last collected sample, so it costs no extra query.
-    pub fn gpu_by_pid(&self) -> HashMap<(u32, u64), f32> {
-        let Some(g) = self.gpu else { return HashMap::new() };
-        let mut per: HashMap<(u32, u64, String), f64> = HashMap::new();
-        for (name, v) in Self::array(g) {
-            let Some(pid) = pid_of(&name) else { continue };
-            let engtype = name.rsplit("engtype_").next().unwrap_or("").to_string();
-            *per.entry((pid, luid_of(&name), engtype)).or_default() += v;
+    pub fn gpu_by_pid(&self, samples: Option<&[(String, f64)]>) -> HashMap<(u32, u64), f32> {
+        // Opening a popup between ticks is the only time there may be no sample to reuse.
+        let fallback;
+        let samples = match samples {
+            Some(samples) => samples,
+            None => {
+                let Some(g) = self.gpu else { return HashMap::new() };
+                fallback = Self::array(g);
+                &fallback
+            }
+        };
+        let mut per: HashMap<(u32, u64, &str), f64> = HashMap::new();
+        for (name, v) in samples {
+            let Some(pid) = pid_of(name) else { continue };
+            *per.entry((pid, luid_of(name), engine_type(name))).or_default() += v;
         }
         let mut out: HashMap<(u32, u64), f32> = HashMap::new();
         for ((pid, luid, _), v) in per {
@@ -190,10 +183,11 @@ impl Pdh {
         out
     }
 
-    pub fn update(&mut self) {
+    /// Return the current GPU samples for the process list without retaining them across ticks.
+    pub fn update(&mut self) -> Option<Vec<(String, f64)>> {
         unsafe {
             if PdhCollectQueryData(self.query) != 0 {
-                return;
+                return None;
             }
         }
         if let Some(v) = Self::value(self.disk_read) {
@@ -202,12 +196,9 @@ impl Pdh {
         if let Some(v) = Self::value(self.disk_write) {
             self.disk_write_bps = v;
         }
-        if let Some(g) = self.gpu {
-            if let Some(types) = Self::gpu_values(g) {
-                self.gpu_loads = busiest(types.iter().map(|((luid, _), v)| (*luid, *v)));
-                self.gpu_engines.values_mut().for_each(|v| *v = 0.0);
-                self.gpu_engines.extend(busiest(types.iter().map(|((luid, ty), v)| ((*luid, Engine::from_counter(ty)), *v))));
-            }
+        let gpu_samples = self.gpu.and_then(Self::try_array);
+        if let Some(samples) = &gpu_samples {
+            update_gpu_loads(&mut self.gpu_loads, &mut self.gpu_engines, samples);
         }
         if let Some(c) = self.gpu_mem {
             let mut m: HashMap<u64, u64> = HashMap::new();
@@ -223,18 +214,35 @@ impl Pdh {
             }
             self.gpu_shared = m;
         }
+        gpu_samples
     }
 }
 
-/// The highest of the percentages that share a key, as 0..1.
-fn busiest<K: Eq + std::hash::Hash>(values: impl Iterator<Item = (K, f64)>) -> HashMap<K, f32> {
-    let mut out: HashMap<K, f32> = HashMap::new();
-    for (key, v) in values {
-        let v = (v / 100.0).clamp(0.0, 1.0) as f32;
-        let e = out.entry(key).or_insert(0.0);
-        *e = e.max(v);
+/// Borrow the suffix of e.g. "pid_1234_luid_0x00000000_0x0000D1C9_phys_0_eng_3_engtype_3D".
+fn engine_type(name: &str) -> &str {
+    name.rsplit_once("engtype_").map_or(name, |(_, ty)| ty)
+}
+
+/// Sum each driver-reported type across processes first. For both the adapter and each
+/// engine kind, keep the busiest type (e.g. the higher load of Compute_0 and Compute_1).
+fn update_gpu_loads(
+    loads: &mut HashMap<u64, f32>,
+    engines: &mut HashMap<(u64, Engine), f32>,
+    samples: &[(String, f64)],
+) {
+    let mut types: HashMap<(u64, &str), f64> = HashMap::new();
+    for (name, percent) in samples {
+        *types.entry((luid_of(name), engine_type(name))).or_default() += percent;
     }
-    out
+    loads.clear();
+    engines.values_mut().for_each(|v| *v = 0.0);
+    for ((luid, ty), percent) in types {
+        let value = (percent / 100.0).clamp(0.0, 1.0) as f32;
+        let load = loads.entry(luid).or_default();
+        *load = load.max(value);
+        let kind = engines.entry((luid, Engine::from_counter(ty))).or_default();
+        *kind = kind.max(value);
+    }
 }
 
 /// The process id in a GPU Engine / GPU Process Memory instance name ("pid_1234_luid_...").
@@ -246,23 +254,23 @@ fn pid_of(name: &str) -> Option<u32> {
 /// opens and collected only while one is open. Each counter is optional: a missing one (older
 /// Windows, no GPU counters) leaves its values empty.
 pub struct Details {
-    query: isize,
-    ctx_switches: Option<isize>,
-    interrupts: Option<isize>,
-    dpc_time: Option<isize>,
-    interrupt_time: Option<isize>,
-    perf_limit: Option<isize>,
+    query: PDH_HQUERY,
+    ctx_switches: Option<PDH_HCOUNTER>,
+    interrupts: Option<PDH_HCOUNTER>,
+    dpc_time: Option<PDH_HCOUNTER>,
+    interrupt_time: Option<PDH_HCOUNTER>,
+    perf_limit: Option<PDH_HCOUNTER>,
     /// ACPI thermal zones: tenths of a kelvin (Windows 10+), whole kelvins (older)
-    zone_temp_hp: Option<isize>,
-    zone_temp: Option<isize>,
-    disk_idle: Option<isize>,
-    disk_queue: Option<isize>,
-    disk_latency: Option<isize>,
-    disk_iops: Option<isize>,
-    gpu_proc_dedicated: Option<isize>,
-    gpu_proc_shared: Option<isize>,
-    gpu_adapter_dedicated: Option<isize>,
-    gpu_adapter_shared: Option<isize>,
+    zone_temp_hp: Option<PDH_HCOUNTER>,
+    zone_temp: Option<PDH_HCOUNTER>,
+    disk_idle: Option<PDH_HCOUNTER>,
+    disk_queue: Option<PDH_HCOUNTER>,
+    disk_latency: Option<PDH_HCOUNTER>,
+    disk_iops: Option<PDH_HCOUNTER>,
+    gpu_proc_dedicated: Option<PDH_HCOUNTER>,
+    gpu_proc_shared: Option<PDH_HCOUNTER>,
+    gpu_adapter_dedicated: Option<PDH_HCOUNTER>,
+    gpu_adapter_shared: Option<PDH_HCOUNTER>,
 }
 
 #[derive(Default)]
@@ -288,12 +296,12 @@ pub struct DetailSample {
 impl Details {
     pub fn new() -> Option<Self> {
         unsafe {
-            let mut query = 0isize;
+            let mut query = PDH_HQUERY::default();
             if PdhOpenQueryW(None, 0, &mut query) != 0 {
                 return None;
             }
-            let add = |path: &str| -> Option<isize> {
-                let mut c = 0isize;
+            let add = |path: &str| -> Option<PDH_HCOUNTER> {
+                let mut c = PDH_HCOUNTER::default();
                 let p = wide(path);
                 if PdhAddEnglishCounterW(query, pcwstr(&p), 0, &mut c) == 0 { Some(c) } else { None }
             };
@@ -325,7 +333,7 @@ impl Details {
         if unsafe { PdhCollectQueryData(self.query) } != 0 {
             return s;
         }
-        let val = |c: Option<isize>| c.and_then(Pdh::value);
+        let val = |c: Option<PDH_HCOUNTER>| c.and_then(Pdh::value);
         s.ctx_switches = val(self.ctx_switches);
         s.interrupts = val(self.interrupts);
         s.dpc_time = val(self.dpc_time).map(|v| (v / 100.0).clamp(0.0, 1.0) as f32);
@@ -335,7 +343,7 @@ impl Details {
 
         // physical disks: instances are "0 C:", "1 D: E:" (and "_Total")
         let index_of = |name: &str| -> Option<u32> { name.split_whitespace().next()?.parse().ok() };
-        let arr = |c: Option<isize>| -> Vec<(u32, f64)> { c.map(Pdh::array).unwrap_or_default().into_iter().filter_map(|(n, v)| index_of(&n).map(|i| (i, v))).collect() };
+        let arr = |c: Option<PDH_HCOUNTER>| -> Vec<(u32, f64)> { c.map(Pdh::array).unwrap_or_default().into_iter().filter_map(|(n, v)| index_of(&n).map(|i| (i, v))).collect() };
         let (idle, queue, lat, iops) = (arr(self.disk_idle), arr(self.disk_queue), arr(self.disk_latency), arr(self.disk_iops));
         for (i, idle) in &idle {
             let find = |v: &Vec<(u32, f64)>| v.iter().find(|e| e.0 == *i).map(|e| e.1).unwrap_or(0.0);
@@ -343,7 +351,7 @@ impl Details {
             s.disks.push((*i, busy, find(&queue) as f32, (find(&lat) * 1000.0) as f32, find(&iops) as f32));
         }
 
-        let mut sum_pid = |c: Option<isize>, dedicated: bool| {
+        let mut sum_pid = |c: Option<PDH_HCOUNTER>, dedicated: bool| {
             for (name, v) in c.map(Pdh::array).unwrap_or_default() {
                 let Some(pid) = pid_of(&name) else { continue };
                 let e = s.gpu_proc_mem.entry((pid, luid_of(&name))).or_default();
@@ -364,7 +372,7 @@ impl Details {
 
 /// The hottest plausible zone in °C. Zones stuck at the ACPI placeholder 27.8 °C (301 K,
 /// firmware without a real sensor) and out-of-range readings are skipped.
-fn zone_temp(counter: Option<isize>, per_kelvin: f64) -> Option<f32> {
+fn zone_temp(counter: Option<PDH_HCOUNTER>, per_kelvin: f64) -> Option<f32> {
     counter
         .map(Pdh::array)
         .unwrap_or_default()
@@ -408,10 +416,20 @@ mod tests {
 
     #[test]
     fn load_is_the_busiest_engine() {
-        let types = [((1u64, "3D"), 40.0), ((1, "Compute_0"), 20.0), ((1, "Compute_1"), 65.0), ((2, "Copy"), 130.0)];
-        let loads = busiest(types.iter().map(|((l, _), v)| (*l, *v)));
+        let sample = |pid, luid, ty, load| (format!("pid_{pid}_luid_0x0_0x{luid}_phys_0_eng_3_engtype_{ty}"), load);
+        let samples = [
+            sample(11, 1, "3D", 10.0), sample(12, 1, "3D", 30.0),
+            sample(11, 1, "Compute_0", 20.0), sample(12, 1, "Compute_1", 65.0),
+            sample(12, 2, "Copy", 130.0),
+        ];
+        let mut loads = HashMap::new();
+        let mut engines = HashMap::new();
+        update_gpu_loads(&mut loads, &mut engines, &samples);
         assert_eq!((loads[&1], loads[&2]), (0.65, 1.0));
-        let engines = busiest(types.iter().map(|((l, t), v)| ((*l, Engine::from_counter(t)), *v)));
         assert_eq!((engines[&(1, Engine::Graphics)], engines[&(1, Engine::Compute)], engines[&(2, Engine::Copy)]), (0.4, 0.65, 1.0));
+        update_gpu_loads(&mut loads, &mut engines, &[sample(11, 1, "3D", 15.0)]);
+        assert_eq!(loads[&1], 0.15);
+        assert!(!loads.contains_key(&2));
+        assert_eq!(engines[&(1, Engine::Compute)], 0.0);
     }
 }

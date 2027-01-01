@@ -3,6 +3,7 @@
 
 use crate::util::{pcwstr, wide};
 use std::collections::HashMap;
+use std::rc::Rc;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow, UpdateLayeredWindowIndirect, UPDATELAYEREDWINDOWINFO};
@@ -78,7 +79,8 @@ pub struct FontSpec {
 }
 
 pub const FW_NORMAL: i32 = 400;
-pub const FW_SEMIBOLD: i32 = 600;
+// Keep the existing emphasis roles, but use Regular for both in this build.
+pub const FW_SEMIBOLD: i32 = FW_NORMAL;
 /// Not a weight: Windows' symbol font (Segoe Fluent Icons) instead of the UI font.
 pub const FW_ICON: i32 = 1;
 
@@ -636,7 +638,18 @@ impl Canvas {
     }
 
     pub fn measure_text(&mut self, text: &str, font: FontSpec) -> (i32, i32) {
-        self.text.measure(text, font)
+        let layout = self.text.layout(text, font);
+        (layout.w, layout.h)
+    }
+
+    /// Top and height of the visible ink, excluding the font's line padding.
+    pub fn ink_bounds_y(&mut self, text: &str, font: FontSpec) -> (i32, i32) {
+        let Some(g) = self.text.render(text, font) else { return (0, 0) };
+        let visible = |row: &[u8]| row.iter().any(|&v| v != 0);
+        let rows = g.cov.chunks_exact(g.w as usize);
+        let Some(top) = rows.clone().position(visible) else { return (0, 0) };
+        let bottom = rows.rev().position(visible).unwrap_or(0);
+        (top as i32, g.h - (top + bottom) as i32)
     }
 
     /// Draw text with its top-left corner at (x, y). Returns the rendered size.
@@ -703,7 +716,7 @@ impl Canvas {
         let dib = self.dib.as_mut().unwrap();
         dib.copy_region(&self.px, rx, ry, rw, rh);
         unsafe {
-            let _ = BitBlt(hdc, rx, ry, rw, rh, dib.hdc, rx, ry, SRCCOPY);
+            let _ = BitBlt(hdc, rx, ry, rw, rh, Some(dib.hdc), rx, ry, SRCCOPY);
         }
     }
 
@@ -727,7 +740,7 @@ impl Canvas {
         let dib = self.dib.as_mut().unwrap();
         dib.copy_from(&self.px);
         unsafe {
-            let _ = BitBlt(hdc, 0, 0, self.w, self.h, dib.hdc, 0, 0, SRCCOPY);
+            let _ = BitBlt(hdc, 0, 0, self.w, self.h, Some(dib.hdc), 0, 0, SRCCOPY);
         }
     }
 
@@ -747,7 +760,7 @@ impl Canvas {
                 None,
                 dst.as_ref().map(|p| p as *const POINT),
                 Some(&size),
-                dib.hdc,
+                Some(dib.hdc),
                 Some(&src),
                 COLORREF(0),
                 Some(&blend),
@@ -795,8 +808,15 @@ struct Dib {
 
 impl Dib {
     fn new(w: i32, h: i32) -> windows::core::Result<Self> {
+        use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG};
+        if w <= 0 || h <= 0 || w.checked_mul(h).is_none() {
+            return Err(E_INVALIDARG.into());
+        }
         unsafe {
             let hdc = CreateCompatibleDC(None);
+            if hdc.is_invalid() {
+                return Err(E_FAIL.into());
+            }
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -810,8 +830,25 @@ impl Dib {
                 ..Default::default()
             };
             let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-            let hbm = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
-            let old = SelectObject(hdc, hbm);
+            // Until the bitmap is selected there is no Dib to release the DC on error.
+            let hbm = match CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+                Ok(bitmap) => bitmap,
+                Err(error) => {
+                    let _ = DeleteDC(hdc);
+                    return Err(error);
+                }
+            };
+            if bits.is_null() {
+                let _ = DeleteObject(hbm.into());
+                let _ = DeleteDC(hdc);
+                return Err(E_FAIL.into());
+            }
+            let old = SelectObject(hdc, hbm.into());
+            if old.is_invalid() {
+                let _ = DeleteObject(hbm.into());
+                let _ = DeleteDC(hdc);
+                return Err(E_FAIL.into());
+            }
             Ok(Self { w, h, hdc, hbm, old, bits: bits as *mut u32 })
         }
     }
@@ -836,32 +873,53 @@ impl Drop for Dib {
     fn drop(&mut self) {
         unsafe {
             SelectObject(self.hdc, self.old);
-            let _ = DeleteObject(self.hbm);
+            let _ = DeleteObject(self.hbm.into());
             let _ = DeleteDC(self.hdc);
         }
     }
 }
 
-/// The UI font: Segoe UI Variable (Windows 11) where installed, else Segoe UI. Checked once by
-/// asking GDI which face it actually picked for the Variable name.
-fn ui_face(hdc: HDC) -> &'static str {
-    static FACE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    FACE.get_or_init(|| unsafe {
-        const VARIABLE: &str = "Segoe UI Variable Text";
-        let face = wide(VARIABLE);
-        let f = CreateFontW(-12, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_TT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, CLEARTYPE_QUALITY.0 as u32, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, pcwstr(&face));
-        let old = SelectObject(hdc, f);
-        let mut got = [0u16; 64];
-        let n = GetTextFaceW(hdc, Some(&mut got)) as usize;
-        SelectObject(hdc, old);
-        let _ = DeleteObject(f);
-        let picked = String::from_utf16_lossy(&got[..n.saturating_sub(1).min(got.len())]);
-        if picked.eq_ignore_ascii_case(VARIABLE) {
-            VARIABLE
-        } else {
-            "Segoe UI"
+const LATIN: &str = "RobotoMono Nerd Font";
+const CHINESE: &str = "HarmonyOS Sans SC";
+const SYMBOLS: &str = "Segoe UI Symbol";
+
+fn text_face(ch: char) -> &'static str {
+    match ch {
+        // The close and warning signs are missing from both preferred faces.
+        '✕' | '⚠' => SYMBOLS,
+        // Han characters, CJK punctuation, full-width forms and symbols missing from RobotoMono.
+        '←' | '↑' | '→' | '↓' | '℃' | '℉' | '■' |
+        '\u{2e80}'..='\u{303f}' | '\u{3100}'..='\u{31bf}' | '\u{3200}'..='\u{9fff}' |
+        '\u{f900}'..='\u{faff}' | '\u{fe10}'..='\u{fe1f}' | '\u{fe30}'..='\u{fe4f}' |
+        '\u{ff01}'..='\u{ff60}' | '\u{ffe0}'..='\u{ffe6}' | '\u{20000}'..='\u{323af}' => CHINESE,
+        _ => LATIN,
+    }
+}
+
+/// Each canvas owns its GDI fonts.
+#[derive(Default)]
+struct Fonts(HashMap<(i32, &'static str), HFONT>);
+
+impl Fonts {
+    fn get(&mut self, px: i32, face: &'static str) -> HFONT {
+        *self.0.entry((px, face)).or_insert_with(|| unsafe {
+            let name = wide(face);
+            CreateFontW(
+                -px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
+                pcwstr(&name),
+            )
+        })
+    }
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for (_, f) in self.0.drain() {
+            unsafe { let _ = DeleteObject(f.into()); }
         }
-    })
+    }
 }
 
 /// Windows' symbol font: Segoe Fluent Icons (Windows 11), else Segoe MDL2 Assets.
@@ -870,12 +928,12 @@ fn icon_face(hdc: HDC) -> &'static str {
     FACE.get_or_init(|| unsafe {
         const FLUENT: &str = "Segoe Fluent Icons";
         let face = wide(FLUENT);
-        let f = CreateFontW(-12, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET.0 as u32, OUT_TT_PRECIS.0 as u32, CLIP_DEFAULT_PRECIS.0 as u32, CLEARTYPE_QUALITY.0 as u32, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, pcwstr(&face));
-        let old = SelectObject(hdc, f);
+        let f = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, pcwstr(&face));
+        let old = SelectObject(hdc, f.into());
         let mut got = [0u16; 64];
         let n = GetTextFaceW(hdc, Some(&mut got)) as usize;
         SelectObject(hdc, old);
-        let _ = DeleteObject(f);
+        let _ = DeleteObject(f.into());
         let picked = String::from_utf16_lossy(&got[..n.saturating_sub(1).min(got.len())]);
         if picked.eq_ignore_ascii_case(FLUENT) {
             FLUENT
@@ -885,11 +943,48 @@ fn icon_face(hdc: HDC) -> &'static str {
     })
 }
 
-/// Rendered texts kept per (text, font), shared by every canvas of the UI thread.
+/// Look up borrowed strings without allocating on each frame. A label normally
+/// has only one or two font sizes. Count each size towards the cache limit.
 const TEXT_CACHE_MAX: usize = 4000;
+#[derive(Default)]
+struct TextCache {
+    labels: HashMap<String, Vec<(FontSpec, Rc<TextLayout>)>>,
+    count: usize,
+}
+
+impl TextCache {
+    fn get(&self, text: &str, spec: FontSpec) -> Option<Rc<TextLayout>> {
+        self.labels.get(text)?.iter().find(|(font, _)| *font == spec).map(|(_, layout)| Rc::clone(layout))
+    }
+
+    fn insert(&mut self, text: &str, spec: FontSpec, layout: Rc<TextLayout>) {
+        if self.count >= TEXT_CACHE_MAX {
+            self.labels.clear();
+            self.count = 0;
+        }
+        self.labels.entry(text.to_owned()).or_default().push((spec, layout));
+        self.count += 1;
+    }
+}
+
 thread_local! {
-    static GLYPH_CACHE: std::cell::RefCell<HashMap<(String, FontSpec), Option<std::rc::Rc<Glyphs>>>> = std::cell::RefCell::new(HashMap::new());
-    static TEXT_SIZES: std::cell::RefCell<HashMap<(String, FontSpec), (i32, i32)>> = std::cell::RefCell::new(HashMap::new());
+    static TEXT_CACHE: std::cell::RefCell<TextCache> = std::cell::RefCell::default();
+}
+
+struct TextRun {
+    face: &'static str,
+    text: Vec<u16>,
+    x: i32,
+    ascent: i32,
+}
+
+#[derive(Default)]
+struct TextLayout {
+    runs: Vec<TextRun>,
+    glyphs: std::cell::OnceCell<Option<Rc<Glyphs>>>,
+    w: i32,
+    h: i32,
+    baseline: i32,
 }
 
 struct Glyphs {
@@ -901,103 +996,79 @@ struct Glyphs {
 /// Renders text through GDI (grayscale antialiasing) into a coverage mask.
 struct TextRenderer {
     hdc: HDC,
-    fonts: HashMap<FontSpec, HFONT>,
+    fonts: Fonts,
 }
 
 impl TextRenderer {
     fn new() -> Self {
-        Self { hdc: unsafe { CreateCompatibleDC(None) }, fonts: HashMap::new() }
+        Self { hdc: unsafe { CreateCompatibleDC(None) }, fonts: Fonts::default() }
     }
 
-    fn font(&mut self, spec: FontSpec) -> HFONT {
-        let hdc = self.hdc;
-        *self.fonts.entry(spec).or_insert_with(|| unsafe {
-            let icons = spec.weight == FW_ICON;
-            let face = wide(if icons { icon_face(hdc) } else { ui_face(hdc) });
-            CreateFontW(
-                -spec.px,
-                0,
-                0,
-                0,
-                if icons { FW_NORMAL } else { spec.weight },
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET.0 as u32,
-                OUT_TT_PRECIS.0 as u32,
-                CLIP_DEFAULT_PRECIS.0 as u32,
-                // Segoe UI's gasp table forbids grayscale AA at small sizes (text came out jagged);
-                // ClearType is allowed at every size, and we average its RGB coverage below.
-                CLEARTYPE_QUALITY.0 as u32,
-                (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-                pcwstr(&face),
-            )
-        })
-    }
-
-    /// The size of a text, from the shared cache when it was measured before.
-    fn measure(&mut self, text: &str, spec: FontSpec) -> (i32, i32) {
-        let key = (text.to_string(), spec);
-        if let Some(s) = TEXT_SIZES.with(|m| m.borrow().get(&key).copied()) {
-            return s;
+    /// Measurement and painting use the same runs, including their common baseline.
+    /// Cache face names, since each canvas owns its own font handles.
+    fn layout(&mut self, text: &str, spec: FontSpec) -> Rc<TextLayout> {
+        if let Some(layout) = TEXT_CACHE.with_borrow(|cache| cache.get(text, spec)) {
+            return layout;
         }
-        let s = self.measure_uncached(text, spec);
-        TEXT_SIZES.with(|m| {
-            let mut m = m.borrow_mut();
-            if m.len() > TEXT_CACHE_MAX {
-                m.clear();
+        let layout = Rc::new(self.layout_uncached(text, spec));
+        TEXT_CACHE.with_borrow_mut(|cache| cache.insert(text, spec, Rc::clone(&layout)));
+        layout
+    }
+
+    fn layout_uncached(&mut self, mut text: &str, spec: FontSpec) -> TextLayout {
+        let mut layout = TextLayout::default();
+        let mut descent = 0;
+        while let Some(first) = text.chars().next() {
+            let (face, end) = if spec.weight == FW_ICON {
+                (icon_face(self.hdc), text.len())
+            } else {
+                let face = text_face(first);
+                let end = text.find(|ch| text_face(ch) != face).unwrap_or(text.len());
+                (face, end)
+            };
+            let run: Vec<u16> = text[..end].encode_utf16().collect();
+            text = &text[end..];
+            let font = self.fonts.get(spec.px, face);
+            let mut size = SIZE::default();
+            let mut metrics = TEXTMETRICW::default();
+            unsafe {
+                let old = SelectObject(self.hdc, font.into());
+                let _ = GetTextExtentPoint32W(self.hdc, &run, &mut size);
+                let _ = GetTextMetricsW(self.hdc, &mut metrics);
+                SelectObject(self.hdc, old);
             }
-            m.insert(key, s);
-        });
-        s
-    }
-
-    fn measure_uncached(&mut self, text: &str, spec: FontSpec) -> (i32, i32) {
-        let font = self.font(spec);
-        let t: Vec<u16> = text.encode_utf16().collect();
-        let mut sz = SIZE::default();
-        unsafe {
-            let old = SelectObject(self.hdc, font);
-            let _ = GetTextExtentPoint32W(self.hdc, &t, &mut sz);
-            SelectObject(self.hdc, old);
+            layout.runs.push(TextRun { face, text: run, x: layout.w, ascent: metrics.tmAscent });
+            layout.w += size.cx;
+            layout.baseline = layout.baseline.max(metrics.tmAscent);
+            descent = descent.max(metrics.tmDescent);
         }
-        (sz.cx, sz.cy)
+        layout.h = layout.baseline + descent;
+        layout
     }
 
     /// The coverage mask of a text, from the shared cache when it was drawn before: a popup
     /// redraws mostly the same labels every second, and GDI rendering is the slow part.
-    fn render(&mut self, text: &str, spec: FontSpec) -> Option<std::rc::Rc<Glyphs>> {
-        let key = (text.to_string(), spec);
-        if let Some(g) = GLYPH_CACHE.with(|m| m.borrow().get(&key).cloned()) {
-            return g;
-        }
-        let g = self.render_uncached(text, spec).map(std::rc::Rc::new);
-        GLYPH_CACHE.with(|m| {
-            let mut m = m.borrow_mut();
-            if m.len() > TEXT_CACHE_MAX {
-                m.clear();
-            }
-            m.insert(key, g.clone());
-        });
-        g
+    fn render(&mut self, text: &str, spec: FontSpec) -> Option<Rc<Glyphs>> {
+        let layout = self.layout(text, spec);
+        layout.glyphs.get_or_init(|| self.render_uncached(&layout, spec).map(Rc::new)).clone()
     }
 
-    fn render_uncached(&mut self, text: &str, spec: FontSpec) -> Option<Glyphs> {
-        let (w, h) = self.measure(text, spec);
+    fn render_uncached(&mut self, layout: &TextLayout, spec: FontSpec) -> Option<Glyphs> {
+        let (w, h) = (layout.w, layout.h);
         if w <= 0 || h <= 0 {
             return None;
         }
-        let font = self.font(spec);
         let dib = Dib::new(w, h).ok()?;
-        let mut t: Vec<u16> = text.encode_utf16().collect();
         unsafe {
             std::ptr::write_bytes(dib.bits, 0, (w * h) as usize);
-            let old = SelectObject(dib.hdc, font);
             SetTextColor(dib.hdc, COLORREF(0x00FF_FFFF));
             SetBkMode(dib.hdc, TRANSPARENT);
-            let mut rc = RECT { left: 0, top: 0, right: w, bottom: h };
-            DrawTextW(dib.hdc, &mut t, &mut rc, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
-            SelectObject(dib.hdc, old);
+            for run in &layout.runs {
+                let old = SelectObject(dib.hdc, self.fonts.get(spec.px, run.face).into());
+                let _ = TextOutW(dib.hdc, run.x, layout.baseline - run.ascent, &run.text);
+                SelectObject(dib.hdc, old);
+            }
+            let _ = GdiFlush();
             let src = std::slice::from_raw_parts(dib.bits, (w * h) as usize);
             let cov = src
                 .iter()
@@ -1016,10 +1087,80 @@ impl TextRenderer {
 impl Drop for TextRenderer {
     fn drop(&mut self) {
         unsafe {
-            for (_, f) in self.fonts.drain() {
-                let _ = DeleteObject(f);
-            }
             let _ = DeleteDC(self.hdc);
+        }
+    }
+}
+
+#[cfg(test)]
+mod text_tests {
+    use super::*;
+
+    #[test]
+    fn cached_layouts_distinguish_fonts_and_release_glyphs_at_the_limit() {
+        let mut renderer = TextRenderer::new();
+        let f = FontSpec { px: 12, weight: FW_NORMAL };
+        let g = renderer.render("NET", f).unwrap();
+        let cached = renderer.render("NET", f).unwrap();
+        assert!(Rc::ptr_eq(&g, &cached));
+        let larger = renderer.render("NET", FontSpec { px: 18, ..f }).unwrap();
+        assert!(!Rc::ptr_eq(&g, &larger));
+        let mut cache = TextCache::default();
+        let layout = Rc::new(TextLayout::default());
+        let mask = Rc::new(Glyphs { w: 1, h: 1, cov: vec![255] });
+        let old_mask = Rc::downgrade(&mask);
+        assert!(layout.glyphs.set(Some(mask)).is_ok());
+        let old = Rc::downgrade(&layout);
+        cache.insert("test", f, layout);
+        for i in 0..TEXT_CACHE_MAX {
+            cache.insert(&i.to_string(), f, Rc::default());
+        }
+        assert_eq!(cache.count, 1);
+        assert!(old.upgrade().is_none());
+        assert!(old_mask.upgrade().is_none());
+    }
+
+    #[test]
+    fn mixed_text_uses_the_same_runs_for_measurement_and_painting() {
+        let mut renderer = TextRenderer::new();
+        let f = FontSpec { px: 16, weight: FW_NORMAL };
+        let text = "NET 下载：↓12.5 MB/s";
+        let layout = renderer.layout(text, f);
+        let parts = [("NET ", LATIN), ("下载：↓", CHINESE), ("12.5 MB/s", LATIN)];
+        assert_eq!(layout.runs.len(), parts.len());
+        let mut x = 0;
+        for (run, (part, face)) in layout.runs.iter().zip(parts) {
+            assert_eq!(run.face, face);
+            assert_eq!(run.x, x);
+            assert_eq!(String::from_utf16_lossy(&run.text), part);
+            x += renderer.layout(part, f).w;
+        }
+        let glyphs = renderer.render(text, f).unwrap();
+        assert_eq!((glyphs.w, glyphs.h), (x, layout.h));
+        assert!(renderer.render("", f).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires the two preferred fonts installed locally"]
+    fn installed_regular_faces() {
+        let mut renderer = TextRenderer::new();
+        for (face, sample) in [(LATIN, "RW123"), (CHINESE, "读写↓↑→"), (SYMBOLS, "✕⚠")] {
+            let font = renderer.fonts.get(12, face);
+            let mut name = [0u16; 64];
+            let mut metrics = TEXTMETRICW::default();
+            let chars = wide(sample);
+            let n = chars.len() - 1;
+            let mut ids = vec![0u16; n];
+            unsafe {
+                let old = SelectObject(renderer.hdc, font.into());
+                GetTextFaceW(renderer.hdc, Some(&mut name));
+                let _ = GetTextMetricsW(renderer.hdc, &mut metrics);
+                GetGlyphIndicesW(renderer.hdc, pcwstr(&chars), n as i32, ids.as_mut_ptr(), GGI_MARK_NONEXISTING_GLYPHS);
+                SelectObject(renderer.hdc, old);
+            }
+            assert_eq!(String::from_utf16_lossy(&name).trim_end_matches('\0'), face);
+            assert_eq!(metrics.tmWeight, FW_NORMAL);
+            assert!(ids.iter().all(|&id| id != 0 && id != 0xffff), "{sample}: {ids:?}");
         }
     }
 }

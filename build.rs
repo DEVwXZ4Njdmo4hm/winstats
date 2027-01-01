@@ -1,9 +1,11 @@
 //! Embeds the Windows resources: icon, VERSIONINFO (product, version, author) and a manifest.
 
 fn main() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
-    }
+    assert_eq!(
+        std::env::var("TARGET").unwrap(),
+        "x86_64-pc-windows-msvc",
+        "This build of winstats supports only Windows x64 (MSVC)"
+    );
     println!("cargo:rerun-if-changed=assets/winstats.ico");
     println!("cargo:rerun-if-changed=assets/winstats.manifest");
     println!("cargo:rerun-if-changed=build.rs");
@@ -13,7 +15,8 @@ fn main() {
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let year = 1970 + (secs as f64 / 86400.0 / 365.2425) as u64;
     let mut res = winresource::WindowsResource::new();
-    res.set_icon("assets/winstats.ico")
+    // LoadImageW in the About window uses IDI_APPLICATION (32512).
+    res.set_icon_with_id("assets/winstats.ico", "32512")
         .set_manifest_file("assets/winstats.manifest")
         .set("ProductName", "winstats")
         .set("FileDescription", "System resource widgets embedded in the Windows taskbar")

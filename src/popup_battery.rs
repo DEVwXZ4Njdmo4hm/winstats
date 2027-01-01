@@ -4,7 +4,7 @@
 //! Every number says what it is: plain = measured by a sensor, "calc." = derived from measured
 //! values, "—" with "not reported" = the hardware does not tell. See `metrics::powerflow`.
 
-use super::{head, pct, sub, Action, Hit, Ui};
+use super::{pct, Action, Hit, Ui};
 use crate::canvas::{Canvas, Color, FontSpec, FW_NORMAL, FW_SEMIBOLD};
 use crate::i18n::{t, tf};
 use crate::metrics::power::{Cell, HistPoint, MeterRole, SourceKind, Telemetry, HIST_STEP};
@@ -155,8 +155,7 @@ fn watts1(w: f32) -> String {
     format!("{w:.1} W")
 }
 
-/// The battery as a remote agent or the plain Windows API describe it, for machines without
-/// the power worker.
+/// Basic Windows battery readings when the power worker is unavailable.
 fn basic_telemetry(m: &MetricsData) -> Telemetry {
     let mut t = Telemetry::default();
     if let Some(b) = m.battery {
@@ -170,8 +169,6 @@ fn basic_telemetry(m: &MetricsData) -> Telemetry {
             rate_mw: (d.rate_mw != 0 || m.battery.map_or(false, |b| b.on_ac)).then_some(d.rate_mw),
             capacity_mwh: known(d.remaining_mwh),
             full_mwh: known(d.max_mwh),
-            design_mwh: known(d.design_mwh),
-            cycles: d.cycles,
             charging: m.battery.map_or(false, |b| b.charging),
             ..Default::default()
         });
@@ -189,7 +186,7 @@ pub(super) fn chart_page(ui: &mut Ui, m: &MetricsData, chart_h: f32) {
     // charge 25 %, battery power 35 %, consumption 40 %
     let h = chart_h.max(240.0);
     history(ui, &m.power_history, now, true, full_wh, (h * 0.25, h * 0.35));
-    draw_history(ui, &m.power_history, now, true, h * 0.40, draw_ceiling(m.power_tel.as_deref()));
+    draw_history(ui, &m.power_history, now, true, h * 0.40);
 }
 
 pub fn draw(ui: &mut Ui, m: &MetricsData) {
@@ -202,16 +199,16 @@ pub fn draw(ui: &mut Ui, m: &MetricsData) {
         }
     };
     if m.battery.is_none() && tel.cells.is_empty() && tel.level.is_none() {
-        ui.title(&head(m, "popup.battery"), &sub(m, &t("popup.no_battery")));
+        ui.title(&t("popup.battery"), &t("popup.no_battery"));
         return;
     }
     let flow = powerflow::flow(tel);
     let level = tel.level.or(m.battery.map(|b| b.level));
     let title = match level {
-        Some(l) => format!("{} \u{00B7} {}", head(m, "popup.battery"), pct(l)),
-        None => head(m, "popup.battery"),
+        Some(l) => format!("{} \u{00B7} {}", t("popup.battery"), pct(l)),
+        None => t("popup.battery"),
     };
-    ui.title(&title, &sub(m, &state_line(tel, &flow, level)));
+    ui.title(&title, &state_line(tel, &flow, level));
     let earlier = earlier_reading(tel);
     let basis = system_basis(tel, &flow, chip(tel).total);
     let has_earlier = earlier.is_some();
@@ -220,7 +217,6 @@ pub fn draw(ui: &mut Ui, m: &MetricsData) {
     let hw = hw_names(m, tel);
     diagram(ui, tel, &flow, level, earlier, &hw);
     ui.space(10.0);
-    let local = m.host.is_empty();
     let full_wh = {
         let f: u32 = tel.cells.iter().filter_map(|c| c.full_mwh).sum();
         (f > 0).then(|| f as f32 / 1000.0)
@@ -229,30 +225,21 @@ pub fn draw(ui: &mut Ui, m: &MetricsData) {
     let w = (ui.w - gap) / 2;
     let top = ui.y;
     let h1 = column(ui, 0, w, top, &|ui| {
-        readings(ui, tel, local);
+        readings(ui, tel);
         note(ui, tel, &flow, basis, has_earlier);
         // the passive model on machines that have one: what it has learned and what it still needs
-        if let Some(l) = tel.learning.as_ref().filter(|_| local) {
+        if let Some(l) = &tel.learning {
             learning_section(ui, l, tel.on_ac == Some(true));
         }
-        if local {
-            standby_section(ui, m);
-        }
-        // a remote machine's history is what came while it was connected
-        if local || !m.power_history.is_empty() {
-            history(ui, &m.power_history, tel.at_unix, false, full_wh, (64.0, 72.0));
-        }
+        standby_section(ui, m);
+        history(ui, &m.power_history, tel.at_unix, false, full_wh, (64.0, 72.0));
     });
     // the right column: what can be set
     let h2 = column(ui, w + gap, w, top, &|ui| {
-        if local {
-            quick_section(ui, m);
-            ui.space(6.0);
-            link(ui, &t("power.open_settings"), "ms-settings:powersleep");
-        }
-        if local || !m.power_history.is_empty() {
-            draw_history(ui, &m.power_history, tel.at_unix, false, 136.0, draw_ceiling(Some(tel)));
-        }
+        quick_section(ui, m);
+        ui.space(6.0);
+        link(ui, &t("power.open_settings"), "ms-settings:powersleep");
+        draw_history(ui, &m.power_history, tel.at_unix, false, 136.0);
     });
     ui.y = top + h1.max(h2);
 }
@@ -291,7 +278,6 @@ fn column(ui: &mut Ui, x: i32, w: i32, top: i32, f: &dyn Fn(&mut Ui)) -> i32 {
             anim_bg: Vec::new(),
             phase: ui.phase,
             max_rows: None,
-            ping_edit: None,
             flipped: ui.flipped,
             fold_open: false,
             fold: Vec::new(),
@@ -487,10 +473,16 @@ fn node(ui: &mut Ui, rect: (i32, i32, i32, i32), kind: Icon, shown: &Shown, capt
     card_frame(ui, rect, 8.0);
     let fv = ui.font(value_dip, FW_SEMIBOLD);
     let fc = ui.font(9.5, FW_NORMAL);
-    let fq = ui.font(8.5, FW_NORMAL);
     let icon_h = ui.t.s(15.0);
     let gap = ui.t.s(4.0);
     let inner = w - ui.t.s(6.0);
+    // Keep the unit in e.g. "estimated ±1.1 W" visible with the wider monospaced face.
+    let mut fq = ui.font(8.5, FW_NORMAL);
+    if let Some(q) = &shown.quality {
+        while fq.px > ui.t.s(7.5) && ui.c.measure_text(q, fq).0 > inner {
+            fq.px -= 1;
+        }
+    }
     let (vw, vh) = ui.c.measure_text(&shown.value, fv);
     let (_, ch) = ui.c.measure_text(caption, fc);
     let qh = shown.quality.as_ref().map_or(0, |q| ui.c.measure_text(q, fq).1);
@@ -883,9 +875,9 @@ fn row(ui: &mut Ui, label: &str, tag: Option<&str>, value: &str) {
     ui.proc_row(label, tag, value);
 }
 
-fn readings(ui: &mut Ui, tel: &Telemetry, local: bool) {
+fn readings(ui: &mut Ui, tel: &Telemetry) {
     let calc = t("power.calculated");
-    if local && tel.at_unix > 0 {
+    if tel.at_unix > 0 {
         row(ui, &t("power.read_at"), None, &clock(tel.at_unix));
     }
     if let Some(mv) = tel.voltage_mv() {
@@ -915,9 +907,6 @@ fn readings(ui: &mut Ui, tel: &Telemetry, local: bool) {
             SourceKind::Usb => t("power.source_usb"),
             SourceKind::Wireless => t("power.source_wireless"),
         };
-        if let Some(w) = tel.source_w {
-            text.push_str(&format!(" \u{00B7} {w} W"));
-        }
         if let Some(ma) = max_ma {
             text.push_str(&format!(" \u{00B7} {}", tf("power.max_current", &[("a", &format!("{:.2}", ma as f32 / 1000.0))])));
         }
@@ -934,18 +923,16 @@ fn readings(ui: &mut Ui, tel: &Telemetry, local: bool) {
         row(ui, &label, Some("EMI"), &watts(mc.watts));
         ui.hover_tip(start, tf("power.meter_tip", &[("name", &mc.name)]));
     }
-    if local {
-        let start = ui.y;
-        let on = tel.saver;
-        let value = if on { t("power.on") } else { t("power.off") };
-        let f = ui.font(11.0, FW_NORMAL);
-        let (vw, h) = ui.c.measure_text(&value, f);
-        ui.clipped(&t("power.energy_saver"), 0, ui.y, ui.w - vw - ui.t.s(8.0), f, ui.t.dim);
-        ui.c.draw_text(&value, ui.w - vw, ui.y, f, if on { palette(ui.t.light).discharge } else { ui.t.text });
-        ui.y += h + ui.t.s(3.0);
-        ui.clickable(start, Action::OpenUri("ms-settings:batterysaver".into()));
-        ui.hover_tip(start, t("power.open_settings"));
-    }
+    let start = ui.y;
+    let on = tel.saver;
+    let value = if on { t("power.on") } else { t("power.off") };
+    let f = ui.font(11.0, FW_NORMAL);
+    let (vw, h) = ui.c.measure_text(&value, f);
+    ui.clipped(&t("power.energy_saver"), 0, ui.y, ui.w - vw - ui.t.s(8.0), f, ui.t.dim);
+    ui.c.draw_text(&value, ui.w - vw, ui.y, f, if on { palette(ui.t.light).discharge } else { ui.t.text });
+    ui.y += h + ui.t.s(3.0);
+    ui.clickable(start, Action::OpenUri("ms-settings:batterysaver".into()));
+    ui.hover_tip(start, t("power.open_settings"));
     if let Some(cell) = tel.cells.first() {
         let parts: Vec<String> = [cell.name.clone(), cell.manufacturer.clone(), cell.chemistry.clone()].into_iter().filter(|s| !s.is_empty()).collect();
         if !parts.is_empty() {
@@ -999,27 +986,41 @@ fn age_text(secs: u64) -> String {
     }
 }
 
+/// Keep closing punctuation with the preceding character and Latin words intact.
+fn cjk_tokens(text: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start = 0;
+    let mut prev = ' ';
+    for (i, ch) in text.char_indices() {
+        if i > 0 && !"，。！？、：；）》」』】”’".contains(ch) && !"（《「『【“‘".contains(prev)
+            && !(prev.is_ascii_alphanumeric() && ch.is_ascii_alphanumeric())
+        {
+            tokens.push(&text[start..i]);
+            start = i;
+        }
+        prev = ch;
+    }
+    tokens.push(&text[start..]);
+    tokens
+}
+
 /// Dim text word-wrapped across the full width.
-pub(super) fn wrap(ui: &mut Ui, text: &str, f: FontSpec, color: Color) {
-    let h = ui.c.measure_text("X", f).1;
+fn wrap(ui: &mut Ui, text: &str, f: FontSpec, color: Color) {
     let mut line = String::new();
-    // CJK text breaks between any characters (it has few or no spaces); other text at spaces
     let cjk = text.chars().any(|c| (c as u32) >= 0x2E80);
-    let tokens: Vec<String> = if cjk { text.chars().map(|c| c.to_string()).collect() } else { text.split(' ').map(|s| s.to_string()).collect() };
+    let tokens = if cjk { cjk_tokens(text) } else { text.split(' ').collect() };
     let sep = if cjk { "" } else { " " };
     for word in tokens {
-        let candidate = if line.is_empty() { word.clone() } else { format!("{line}{sep}{word}") };
+        let candidate = if line.is_empty() { word.trim_start().to_string() } else { format!("{line}{sep}{word}") };
         if line.is_empty() || ui.c.measure_text(&candidate, f).0 <= ui.w {
             line = candidate;
         } else {
-            ui.c.draw_text(&line, 0, ui.y, f, color);
-            ui.y += h;
-            line = word;
+            ui.y += ui.c.draw_text(&line, 0, ui.y, f, color).1;
+            line = word.trim_start().to_string();
         }
     }
     if !line.is_empty() {
-        ui.c.draw_text(&line, 0, ui.y, f, color);
-        ui.y += h;
+        ui.y += ui.c.draw_text(&line, 0, ui.y, f, color).1;
     }
     ui.space(2.0);
 }
@@ -1126,10 +1127,12 @@ fn learning_section(ui: &mut Ui, l: &crate::metrics::powermodel::Learning, on_ac
         let line = tf("power.model_done", &[("n", &l.n.to_string()), ("acc", &acc)]);
         let f = ui.font(10.5, FW_NORMAL);
         let start = ui.y;
-        let (_, h) = ui.c.draw_text_clipped(&line, 0, ui.y, ui.w - ui.t.s(70.0), f, p.charge);
         let fl = ui.font(9.5, FW_NORMAL);
         let link = t(if open { "popup.less" } else { "power.model_details" });
         let lw = ui.c.measure_text(&link, fl).0;
+        let available = ui.w - lw - ui.t.s(6.0);
+        let f = if ui.c.measure_text(&line, f).0 <= available { f } else { fl };
+        let (_, h) = ui.clipped(&line, 0, ui.y, available, f, p.charge);
         ui.c.draw_text(&link, ui.w - lw, ui.y + ui.t.s(1.0), fl, ui.t.accent);
         ui.y += h + ui.t.s(5.0);
         ui.clickable(start, Action::Expand("model".into()));
@@ -1516,17 +1519,10 @@ pub(super) fn history(ui: &mut Ui, points: &[HistPoint], now: u64, big: bool, fu
     }
 }
 
-/// The most a battery machine can draw, W: a little over its charger's rating where it reports
-/// one, else what the largest laptop chargers give. A reading above it (a sensor glitch) neither
-/// stretches the draw chart's scale nor leaves the chart.
-fn draw_ceiling(tel: Option<&Telemetry>) -> f32 {
-    tel.map_or(330.0, powerflow::ceiling)
-}
-
 /// The machine's draw over time, stacked by consumer: the chip parts (measured), screens and
 /// conversion (learned) and the remainder of the total. Where the total is unknown (on AC before
-/// the model has learned) only the metered chip parts are stacked. `ceiling`: see `draw_ceiling`.
-pub(super) fn draw_history(ui: &mut Ui, points: &[HistPoint], now: u64, big: bool, height: f32, ceiling: f32) {
+/// the model has learned) only the metered chip parts are stacked.
+fn draw_history(ui: &mut Ui, points: &[HistPoint], now: u64, big: bool, height: f32) {
     let now = if now == 0 { points.last().map_or(0, |p| p.at) } else { now };
     let hours = match ui.t.battery_hours {
         h @ (1 | 6 | 24) => h,
@@ -1543,8 +1539,8 @@ pub(super) fn draw_history(ui: &mut Ui, points: &[HistPoint], now: u64, big: boo
     let (x, y, w, h) = ui.chart_box(height);
     // a point drawing more than the machine can (a glitch, or one saved before the ceiling) is
     // left out altogether rather than drawn
-    let sane = move |p: &HistPoint| p.split.total.is_nan() || p.split.total <= ceiling;
-    let series: Vec<Vec<Option<f32>>> = (0..6).map(|k| columns(points, now, window, w, move |p| if sane(p) && p.split.parts[k] <= ceiling { p.split.parts[k] } else { f32::NAN })).collect();
+    let sane = move |p: &HistPoint| p.split.total.is_nan() || p.split.total <= powerflow::MAX_DRAW_W;
+    let series: Vec<Vec<Option<f32>>> = (0..6).map(|k| columns(points, now, window, w, move |p| if sane(p) && p.split.parts[k] <= powerflow::MAX_DRAW_W { p.split.parts[k] } else { f32::NAN })).collect();
     let total = columns(points, now, window, w, move |p| if sane(p) { p.split.total } else { f32::NAN });
     // per column: the stacked sum (the total where known, else what is metered)
     let stack: Vec<Option<f32>> = (0..w as usize)
@@ -1635,6 +1631,11 @@ pub(super) fn draw_history(ui: &mut Ui, points: &[HistPoint], now: u64, big: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cjk_wrap_keeps_punctuation_and_latin_words_together() {
+        assert_eq!(cjk_tokens("电量（CPU），读数。"), ["电", "量", "（CPU），", "读", "数。"]);
+    }
 
     #[test]
     fn hardware_names_are_shortened() {
@@ -1749,7 +1750,7 @@ mod tests {
                     let (text, dim) = if light { (Color::rgb(0x1B, 0x1B, 0x1B), Color::rgba(0x1B, 0x1B, 0x1B, 160)) } else { (Color::rgb(255, 255, 255), Color::rgba(255, 255, 255, 150)) };
                     let theme = Theme {
                         text, dim, accent: if light { Color::rgb(0x00, 0x5F, 0xB8) } else { Color::rgb(0x60, 0xCD, 0xFF) }, outline: None, light, scale: 1.5, inner_h: 20, labels: true, font_scale: 1.0, split_pe: true, chart_w: 34.0, bar_w: 3.0,
-                        modes: [ColorMode::Accent; crate::widgets::MODULE_COUNT], label: None, net_rx: true, net_tx: true, net_bits: false, net_upload_first: false, temp_f: false, animate: true, battery_hours: 6, style: crate::style::Style::Windows, battery_view: Default::default(),
+                        modes: [ColorMode::Accent; crate::widgets::MODULE_COUNT], net_rx: true, net_tx: true, net_bits: false, net_upload_first: true, temp_f: false, animate: true, battery_hours: 6, style: crate::style::Style::Windows, battery_view: Default::default(),
                     };
                     let w = theme.s(super::super::BATTERY_WIDTH_DIP - 28.0);
                     let mut c = Canvas::new();
@@ -1778,7 +1779,7 @@ mod tests {
                         sleeps: vec![crate::metrics::sleepdrain::SleepEvent { from: 1_700_000_000, to: 1_700_033_000, pct_from: 0.81, pct_to: 0.77, mwh_from: Some(58_300), mwh_to: Some(55_400) }],
                         ..Default::default()
                     };
-                    let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.4, max_rows: None, ping_edit: None, flipped: Box::leak(Box::new(std::collections::HashSet::new())), fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+                    let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.4, max_rows: None, flipped: Box::leak(Box::new(std::collections::HashSet::new())), fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
                     draw(&mut ui, &m);
                     // a second redraw of the same popup: what each second costs once it is open
                     let y_was = ui.y;
@@ -1825,7 +1826,7 @@ mod tests {
         for hours in [1u32, 168] {
             let theme = Theme {
                 text: Color::rgb(255, 255, 255), dim: Color::rgba(255, 255, 255, 150), accent: Color::rgb(0x60, 0xCD, 0xFF), outline: None, light: false, scale: 1.5, inner_h: 20, labels: true, font_scale: 1.0, split_pe: true, chart_w: 34.0, bar_w: 3.0,
-                modes: [ColorMode::Accent; crate::widgets::MODULE_COUNT], label: None, net_rx: true, net_tx: true, net_bits: false, net_upload_first: false, temp_f: false, animate: true, battery_hours: hours, style: crate::style::Style::Windows, battery_view: Default::default(),
+                modes: [ColorMode::Accent; crate::widgets::MODULE_COUNT], net_rx: true, net_tx: true, net_bits: false, net_upload_first: true, temp_f: false, animate: true, battery_hours: hours, style: crate::style::Style::Windows, battery_view: Default::default(),
             };
             let m = MetricsData { power_tel: Some(Arc::new(Telemetry { at_unix: now, ..Default::default() })), power_history: Arc::new(hist.clone()), ..Default::default() };
             let (w, h) = (1400, 1050);
@@ -1839,7 +1840,7 @@ mod tests {
                 let t0 = std::time::Instant::now();
                 c.resize(w, h);
                 c.clear();
-                let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: Some((300 + i * 40, 200)), copied: None, anim: None, anim_bg: Vec::new(), phase: 0.0, max_rows: None, ping_edit: None, flipped: &flipped, fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+                let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: Some((300 + i * 40, 200)), copied: None, anim: None, anim_bg: Vec::new(), phase: 0.0, max_rows: None, flipped: &flipped, fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
                 chart_page(&mut ui, &m, 520.0);
                 times.push(t0.elapsed().as_secs_f64() * 1000.0);
             }
@@ -1848,44 +1849,6 @@ mod tests {
             std::fs::create_dir_all(&out).unwrap();
             c.save_bmp(&out.join(format!("charts_{hours}h.bmp")), Color::rgb(0x20, 0x20, 0x20)).unwrap();
         }
-    }
-
-    /// `cargo test remote_mac_preview -- --ignored`: a Mac's battery popup from its agent's data
-    /// (9-30 W system draw, on the charger), in target/previews/remote_mac.bmp.
-    #[test]
-    #[ignore]
-    fn remote_mac_preview() {
-        use crate::widgets::{ColorMode, Theme};
-        use std::sync::Arc;
-        crate::i18n::set_language("ru");
-        let now = 1_800_000_000u64;
-        let hist: Vec<HistPoint> = [30.0f32, 24.4, 19.0, 17.5, 22.0, 26.0, 18.0]
-            .iter()
-            .enumerate()
-            .map(|(i, w)| HistPoint { at: now - (7 - i as u64) * HIST_STEP, level: 1.0, watts: *w, split: crate::metrics::powerflow::Split { total: *w, parts: [f32::NAN, f32::NAN, f32::NAN, f32::NAN, f32::NAN, *w] } })
-            .collect();
-        let cell = crate::metrics::power::Cell { capacity_mwh: Some(85_600), full_mwh: Some(88_000), design_mwh: Some(108_900), voltage_mv: Some(12_526), rate_mw: Some(0), cycles: Some(614), temp_c: Some(33.0), on_line: true, ..Default::default() };
-        let meters = vec![crate::metrics::power::MeterChannel { name: "System".into(), watts: 18.0, role: MeterRole::Platform }];
-        let tel = Telemetry { at_unix: now, cells: vec![cell], level: Some(1.0), on_ac: Some(true), source: Some((SourceKind::Ac, Some(4990))), source_w: Some(140), meters, ..Default::default() };
-        let theme = Theme {
-            text: Color::rgb(255, 255, 255), dim: Color::rgba(255, 255, 255, 150), accent: Color::rgb(0x60, 0xCD, 0xFF), outline: None, light: false, scale: 1.0, inner_h: 20, labels: true, font_scale: 1.0, split_pe: true, chart_w: 34.0, bar_w: 3.0,
-            modes: [ColorMode::Accent; crate::widgets::MODULE_COUNT], label: None, net_rx: true, net_tx: true, net_bits: false, net_upload_first: false, temp_f: false, animate: false, battery_hours: 6, style: crate::style::Style::Windows, battery_view: Default::default(),
-        };
-        let m = MetricsData { host: "mac".into(), power_tel: Some(Arc::new(tel)), power_history: Arc::new(hist), battery: Some(crate::metrics::battery::Battery { level: 1.0, charging: false, on_ac: true, remaining_secs: None }), ..Default::default() };
-        let (w, h) = (560, 900);
-        let mut c = Canvas::new();
-        c.resize(w, h);
-        c.clear();
-        let mut icons = crate::procicon::IconCache::default();
-        let (mut locks, mut frozen) = (Vec::new(), None);
-        let expanded = std::collections::HashSet::new();
-        let flipped = std::collections::HashSet::new();
-        let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.0, max_rows: None, ping_edit: None, flipped: &flipped, fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
-        draw(&mut ui, &m);
-        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("previews");
-        std::fs::create_dir_all(&out).unwrap();
-        c.save_bmp(&out.join("remote_mac.bmp"), Color::rgb(0x20, 0x20, 0x20)).unwrap();
-        crate::i18n::set_language("en");
     }
 
     #[test]

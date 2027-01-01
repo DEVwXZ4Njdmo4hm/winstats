@@ -1,6 +1,5 @@
 //! `winstats --diag [file]`: collect every metric the popups show, as if all of them were open,
 //! and write what each source returned (or that it returned nothing) to a text file, then exit.
-//! For checking a machine without looking at its screen (an old Windows, a remote PC).
 
 use crate::metrics::Metrics;
 use std::fmt::Write as _;
@@ -9,7 +8,7 @@ use std::time::Duration;
 pub fn run(path: &str) {
     let mut out = String::new();
     let _ = writeln!(out, "winstats {} --diag, Windows build {}", env!("CARGO_PKG_VERSION"), crate::util::windows_build());
-    let mut m = Metrics::new("C:", 8, &[], &[]);
+    let mut m = Metrics::new(8, &[], &[]);
     m.gpu_details = true;
     m.npu_details = true;
     // rates need two samples, the process lists and the sensor threads a few more

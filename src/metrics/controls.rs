@@ -25,6 +25,7 @@ pub fn read() -> Snapshot {
 #[derive(Default)]
 struct Shared {
     active: bool,
+    stop: bool,
     every: Duration,
     /// the newest read since the popup opened (None right after it opened)
     snap: Option<Snapshot>,
@@ -42,17 +43,23 @@ impl ControlsWorker {
             let (m, cv) = &*s;
             loop {
                 let mut g = m.lock().unwrap();
-                while !g.active {
+                while !g.active && !g.stop {
                     g = cv.wait(g).unwrap();
+                }
+                if g.stop {
+                    return;
                 }
                 drop(g);
                 let snap = read();
                 let mut g = m.lock().unwrap();
+                if g.stop {
+                    return;
+                }
                 if g.active {
                     g.snap = Some(snap);
                 }
                 let every = g.every;
-                let _ = cv.wait_timeout(g, every).unwrap();
+                let _ = cv.wait_timeout_while(g, every, |s| s.active && !s.stop).unwrap();
             }
         });
         Self { shared }
@@ -84,4 +91,24 @@ impl ControlsWorker {
             g.snap = Some(snap);
         }
     }
+}
+
+impl Drop for ControlsWorker {
+    fn drop(&mut self) {
+        // Wake a parked worker on reload. Never wait for a driver read on the UI thread.
+        let (m, cv) = &*self.shared;
+        if let Ok(mut state) = m.lock() {
+            state.stop = true;
+            cv.notify_one();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn idle_worker_exits_on_drop() {
+    let worker = ControlsWorker::start();
+    let state = Arc::downgrade(&worker.shared);
+    drop(worker);
+    super::assert_worker_released(&state);
 }

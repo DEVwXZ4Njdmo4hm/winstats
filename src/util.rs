@@ -1,11 +1,12 @@
 //! Small helpers: wide strings, registry reads, OS version, theme detection, logging.
 
 use std::io::Write;
+use std::sync::LazyLock;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Wdk::System::SystemServices::RtlGetVersion;
-use windows::core::PCWSTR;
+use windows::core::{s, w, BOOL, PCSTR, PCWSTR};
 
 /// Null-terminated UTF-16 buffer.
 pub fn wide(s: &str) -> Vec<u16> {
@@ -58,40 +59,58 @@ pub fn reg_sz_hklm(subkey: &str, value: &str) -> Option<String> {
 }
 
 pub fn windows_build() -> u32 {
-    let mut info = OSVERSIONINFOW {
-        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
-        ..Default::default()
-    };
-    unsafe {
-        let _ = RtlGetVersion(&mut info);
-    }
-    info.dwBuildNumber
+    static BUILD: LazyLock<u32> = LazyLock::new(|| {
+        let mut info = OSVERSIONINFOW {
+            dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RtlGetVersion(&mut info);
+        }
+        info.dwBuildNumber
+    });
+    *BUILD
 }
 
-/// Load a DLL from System32 by its full path (vendor libraries the drivers install there):
-/// never picked up from the working directory or PATH. None when it is not there.
-pub fn load_system_dll(name: PCWSTR) -> Option<windows::Win32::Foundation::HMODULE> {
-    use windows::Win32::System::LibraryLoader::LoadLibraryW;
+/// Resolve a built-in file name without consulting the working directory or PATH.
+pub fn system_file(name: &str) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut dir = [0u16; 260];
     let n = unsafe { GetSystemDirectoryW(Some(&mut dir)) } as usize;
     if n == 0 || n >= dir.len() {
         return None;
     }
-    let name = unsafe { name.as_wide() };
-    let mut path: Vec<u16> = dir[..n].to_vec();
-    path.push(b'\\' as u16);
-    path.extend_from_slice(name);
-    path.push(0);
-    unsafe { LoadLibraryW(PCWSTR(path.as_ptr())).ok() }
+    let dir = std::ffi::OsString::from_wide(&dir[..n]);
+    Some(std::path::PathBuf::from(dir).join(name))
 }
 
-/// Open a URI (ms-settings:..., https://...) with its registered handler.
+/// Restrict the search for dependent DLLs to the driver's directory and System32.
+pub fn load_driver_dll(path: &std::path::Path) -> Option<windows::core::Owned<windows::Win32::Foundation::HMODULE>> {
+    use windows::Win32::System::LibraryLoader::{
+        LoadLibraryExW, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    if !path.is_absolute() {
+        return None;
+    }
+    let path = windows::core::HSTRING::from(path.as_os_str());
+    let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+    unsafe {
+        let module = LoadLibraryExW(&path, None, flags).ok()?;
+        // This reference is owned by us, including on early exits during driver setup.
+        Some(windows::core::Owned::new(module))
+    }
+}
+
+/// Open a local Windows Settings page.
 pub fn open_uri(uri: &str) {
+    if !uri.starts_with("ms-settings:") {
+        return;
+    }
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let (op, target) = (wide("open"), wide(uri));
-    let r = unsafe { ShellExecuteW(windows::Win32::Foundation::HWND::default(), pcwstr(&op), pcwstr(&target), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
+    let target = wide(uri);
+    let r = unsafe { ShellExecuteW(None, w!("open"), pcwstr(&target), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
     if r.0 as isize <= 32 {
         log(&format!("open {uri} failed: {}", r.0 as isize));
     }
@@ -100,7 +119,7 @@ pub fn open_uri(uri: &str) {
 /// Windows "Animation effects" (Accessibility > Visual effects) is on.
 pub fn animations_enabled() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
-    let mut on = windows::Win32::Foundation::BOOL(1);
+    let mut on = BOOL::from(true);
     unsafe {
         if SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_err() {
             return true;
@@ -109,23 +128,16 @@ pub fn animations_enabled() -> bool {
     on.as_bool()
 }
 
-/// Windows 8 is build 9200; anything older cannot host layered child windows.
-pub fn is_windows7() -> bool {
-    windows_build() < 9200
-}
-
-pub fn user32_proc(name: &str) -> Option<unsafe extern "system" fn() -> isize> {
+pub fn user32_proc(name: PCSTR) -> Option<unsafe extern "system" fn() -> isize> {
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-    let module = unsafe { GetModuleHandleW(windows::core::w!("user32.dll")) }.ok()?;
-    let cname = std::ffi::CString::new(name).ok()?;
-    unsafe { GetProcAddress(module, windows::core::PCSTR::from_raw(cname.as_ptr() as *const u8)) }
+    let module = unsafe { GetModuleHandleW(w!("user32.dll")) }.ok()?;
+    unsafe { GetProcAddress(module, name) }
 }
 
-/// Per-monitor-v2 DPI awareness (Windows 10 1607+), resolved at run time so the binary still
-/// loads on Windows 7/8 where the export does not exist. Returns false when unavailable.
+/// Check for per-monitor DPI support at runtime for early Windows 10 builds.
 pub fn set_per_monitor_dpi() -> bool {
     type SetCtx = unsafe extern "system" fn(*mut core::ffi::c_void) -> i32;
-    let Some(p) = user32_proc("SetProcessDpiAwarenessContext") else { return false };
+    let Some(p) = user32_proc(s!("SetProcessDpiAwarenessContext")) else { return false };
     // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == (HANDLE)-4
     unsafe {
         let f: SetCtx = std::mem::transmute(p);
@@ -136,12 +148,14 @@ pub fn set_per_monitor_dpi() -> bool {
 /// GetDpiForWindow (Windows 10 1607+), or None on older systems.
 pub fn dpi_for_window(hwnd: windows::Win32::Foundation::HWND) -> Option<u32> {
     type GetDpi = unsafe extern "system" fn(windows::Win32::Foundation::HWND) -> u32;
-    let p = user32_proc("GetDpiForWindow")?;
-    let d = unsafe {
-        let f: GetDpi = std::mem::transmute(p);
-        f(hwnd)
-    };
-    if d == 0 { None } else { Some(d) }
+    // The function address is stable, but the window can move between monitors.
+    static GET_DPI: LazyLock<Option<GetDpi>> = LazyLock::new(|| {
+        let p = user32_proc(s!("GetDpiForWindow"))?;
+        let f: GetDpi = unsafe { std::mem::transmute(p) };
+        Some(f)
+    });
+    let dpi = unsafe { (*GET_DPI)?(hwnd) };
+    (dpi != 0).then_some(dpi)
 }
 
 pub fn is_windows11() -> bool {
@@ -155,8 +169,6 @@ pub fn system_light_theme() -> bool {
         "SystemUsesLightTheme",
     ) == Some(1)
 }
-
-/// Windows 11: 1 = taskbar centered (default), 0 = left aligned.
 
 pub fn config_dir() -> std::path::PathBuf {
     let base = std::env::var_os("APPDATA")
@@ -374,59 +386,33 @@ pub fn system_accent_for(light_bg: bool) -> Option<crate::canvas::Color> {
 /// Windows accent colour (DWM colorization), if available.
 pub fn system_accent_color() -> Option<crate::canvas::Color> {
     let mut argb: u32 = 0;
-    let mut opaque = windows::Win32::Foundation::BOOL(0);
+    let mut opaque = BOOL::default();
     unsafe { windows::Win32::Graphics::Dwm::DwmGetColorizationColor(&mut argb, &mut opaque).ok()? };
     Some(crate::canvas::Color::rgb((argb >> 16) as u8, (argb >> 8) as u8, argb as u8))
 }
 
-/// The clipboard's text, if it holds any (pasting into a popup text field).
-pub fn get_clipboard() -> Option<String> {
-    use windows::Win32::Foundation::{HGLOBAL, HWND};
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
-    const CF_UNICODETEXT: u32 = 13;
-    unsafe {
-        OpenClipboard(HWND::default()).ok()?;
-        let mut out = None;
-        if let Ok(h) = GetClipboardData(CF_UNICODETEXT) {
-            let g = HGLOBAL(h.0);
-            let p = GlobalLock(g) as *const u16;
-            if !p.is_null() {
-                let mut n = 0;
-                while n < 4096 && *p.add(n) != 0 {
-                    n += 1;
-                }
-                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
-                let _ = GlobalUnlock(g);
-            }
-        }
-        let _ = CloseClipboard();
-        out
-    }
-}
-
 /// Put `text` on the clipboard as Unicode text.
-pub fn set_clipboard(text: &str) -> bool {
-    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
+pub fn set_clipboard(owner: windows::Win32::Foundation::HWND, text: &str) -> bool {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE};
     use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     const CF_UNICODETEXT: u32 = 13;
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide = wide(text);
     unsafe {
-        if OpenClipboard(HWND::default()).is_err() {
+        if OpenClipboard(Some(owner)).is_err() {
             return false;
         }
         let mut ok = false;
         if EmptyClipboard().is_ok() {
-            if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+            if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of_val(wide.as_slice())) {
                 let p = GlobalLock(h) as *mut u16;
                 if !p.is_null() {
                     std::ptr::copy_nonoverlapping(wide.as_ptr(), p, wide.len());
                     let _ = GlobalUnlock(h);
-                    ok = SetClipboardData(CF_UNICODETEXT, HANDLE(h.0)).is_ok();
+                    ok = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(h.0))).is_ok();
                 }
                 if !ok {
-                    let _ = GlobalFree(HGLOBAL(h.0));
+                    let _ = GlobalFree(Some(h));
                 }
             }
         }

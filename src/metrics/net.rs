@@ -3,6 +3,7 @@
 //! the widget and the chart sum the interfaces the user has not switched off.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::time::Instant;
 use windows::core::GUID;
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HWND, LPARAM, WPARAM};
@@ -13,7 +14,9 @@ use windows::Win32::NetworkManagement::WiFi::{
 };
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
+#[derive(Default)]
 struct IfaceSample {
+    luid: u64,
     guid: GUID,
     alias: String,
     description: String,
@@ -53,8 +56,12 @@ pub struct NetIface {
     pub enabled: bool,
 }
 
+type Addresses = (HashMap<u64, String>, HashMap<GUID, WifiInfo>);
+
+#[derive(Default)]
 pub struct Net {
-    prev: Option<(HashMap<u64, IfaceSample>, Instant)>,
+    prev: HashMap<u64, (u64, u64)>,
+    prev_at: Option<Instant>,
     pub rx_bps: f64,
     pub tx_bps: f64,
     /// bytes since the app started, enabled interfaces only
@@ -70,28 +77,14 @@ pub struct Net {
     pub disabled: Vec<String>,
     /// IPv4 per LUID and Wi-Fi per GUID from the last background read, its time, and the read
     /// under way (the WLAN calls take ~100 ms: never on the UI thread)
-    addr: (HashMap<u64, String>, HashMap<GUID, WifiInfo>),
+    addr: Addresses,
     addr_at: Option<Instant>,
-    addr_rx: Option<std::sync::mpsc::Receiver<(HashMap<u64, String>, HashMap<GUID, WifiInfo>)>>,
+    addr_rx: Option<std::sync::mpsc::Receiver<Addresses>>,
 }
 
 impl Net {
     pub fn new(disabled: &[String]) -> Self {
-        let mut n = Self {
-            prev: None,
-            rx_bps: 0.0,
-            tx_bps: 0.0,
-            total_rx: 0,
-            total_tx: 0,
-            busiest: None,
-            iface_name: String::new(),
-            iface_ip: String::new(),
-            ifaces: Vec::new(),
-            disabled: disabled.to_vec(),
-            addr: (HashMap::new(), HashMap::new()),
-            addr_at: None,
-            addr_rx: None,
-        };
+        let mut n = Self { disabled: disabled.to_vec(), ..Self::default() };
         n.update();
         n
     }
@@ -108,15 +101,16 @@ impl Net {
         }
     }
 
-    fn sample() -> Option<HashMap<u64, IfaceSample>> {
+    fn sample() -> Option<Vec<IfaceSample>> {
         let mut table: *mut MIB_IF_TABLE2 = std::ptr::null_mut();
         unsafe {
             if GetIfTable2(&mut table) != ERROR_SUCCESS || table.is_null() {
                 return None;
             }
             let n = (*table).NumEntries as usize;
-            let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), n);
-            let mut out = HashMap::new();
+            // GetIfTable2 allocates NumEntries rows after its header, valid until FreeMibTable.
+            let rows = std::slice::from_raw_parts((&raw const (*table).Table).cast::<MIB_IF_ROW2>(), n);
+            let mut out = Vec::new();
             for r in rows {
                 if r.Type == IF_TYPE_SOFTWARE_LOOPBACK || r.Type == IF_TYPE_TUNNEL {
                     continue;
@@ -146,16 +140,23 @@ impl Net {
                 } else {
                     ""
                 };
-                let alias = String::from_utf16_lossy(&r.Alias).trim_end_matches('\0').to_string();
-                let description = String::from_utf16_lossy(&r.Description).trim_end_matches('\0').to_string();
+                let name = |s: &[u16]| String::from_utf16_lossy(s.split(|&v| v == 0).next().unwrap_or_default());
+                let alias = name(&r.Alias);
+                let description = name(&r.Description);
                 let len = (r.PhysicalAddressLength as usize).min(r.PhysicalAddress.len());
-                let mac = r.PhysicalAddress[..len].iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":");
+                let mut mac = String::with_capacity(len * 3);
+                for b in &r.PhysicalAddress[..len] {
+                    if !mac.is_empty() {
+                        mac.push(':');
+                    }
+                    let _ = write!(mac, "{b:02X}");
+                }
                 let up = r.OperStatus == IfOperStatusUp;
                 let speed = if up { r.TransmitLinkSpeed } else { 0 };
-                out.insert(
-                    r.InterfaceLuid.Value,
-                    IfaceSample { guid: r.InterfaceGuid, alias, description, kind, up, rx: r.InOctets, tx: r.OutOctets, mac, speed },
-                );
+                out.push(IfaceSample {
+                    luid: r.InterfaceLuid.Value, guid: r.InterfaceGuid, alias, description,
+                    kind, up, rx: r.InOctets, tx: r.OutOctets, mac, speed,
+                });
             }
             FreeMibTable(table as *const _);
             Some(out)
@@ -164,81 +165,52 @@ impl Net {
 
     pub fn update(&mut self) {
         let Some(cur) = Self::sample() else { return };
-        let now = Instant::now();
-        // per-interface rates, keeping ip/ssid from the previous details pass
-        let mut rates: HashMap<u64, (f64, f64, u64, u64)> = HashMap::new();
-        if let Some((prev, t)) = &self.prev {
-            let dt = now.duration_since(*t).as_secs_f64().max(0.001);
-            for (luid, s) in &cur {
-                let (prx, ptx) = prev.get(luid).map(|p| (p.rx, p.tx)).unwrap_or((s.rx, s.tx));
-                let a = s.rx.saturating_sub(prx);
-                let b = s.tx.saturating_sub(ptx);
-                rates.insert(*luid, (a as f64 / dt, b as f64 / dt, a, b));
-            }
-        }
-        let old: HashMap<u64, NetIface> = self.ifaces.drain(..).map(|i| (i.luid, i)).collect();
-        let mut list: Vec<NetIface> = cur
-            .iter()
-            .map(|(luid, s)| {
-                let (rx_bps, tx_bps, _, _) = rates.get(luid).cloned().unwrap_or_default();
-                let o = old.get(luid);
-                NetIface {
-                    luid: *luid,
-                    guid: s.guid,
-                    alias: s.alias.clone(),
-                    description: s.description.clone(),
-                    kind: s.kind,
-                    up: s.up,
-                    rx_bps,
-                    tx_bps,
-                    ip: o.map(|o| o.ip.clone()).unwrap_or_default(),
-                    ssid: o.map(|o| o.ssid.clone()).unwrap_or_default(),
-                    wifi: o.map(|o| o.wifi.clone()).unwrap_or_default(),
-                    mac: s.mac.clone(),
-                    speed: s.speed,
-                    enabled: !self.disabled.contains(&s.alias),
+        self.apply_sample(cur, Instant::now());
+    }
+
+    fn apply_sample(&mut self, mut cur: Vec<IfaceSample>, now: Instant) {
+        // The first sample only sets the baseline, so every delta is zero.
+        let dt = self.prev_at.replace(now).map_or(1.0, |t| now.duration_since(t).as_secs_f64().max(0.001));
+        let mut details: HashMap<_, _> = self.ifaces.drain(..).map(|i| (i.luid, (i.ip, i.ssid, i.wifi))).collect();
+        let mut counters = HashMap::with_capacity(cur.len());
+        cur.sort_by(|a, b| b.up.cmp(&a.up).then_with(|| a.alias.cmp(&b.alias)));
+        // A stale configuration may exclude every interface. In that case count them all.
+        let enable_all = cur.iter().all(|i| self.disabled.contains(&i.alias));
+        let (mut drx, mut dtx) = (0u64, 0u64);
+        let mut best: Option<(usize, u64)> = None;
+        for s in cur {
+            let (prx, ptx) = self.prev.get(&s.luid).copied().unwrap_or((s.rx, s.tx));
+            let (rx, tx) = (s.rx.saturating_sub(prx), s.tx.saturating_sub(ptx));
+            counters.insert(s.luid, (s.rx, s.tx));
+            let enabled = enable_all || !self.disabled.contains(&s.alias);
+            if enabled && s.up {
+                drx += rx;
+                dtx += tx;
+                if best.is_none_or(|(_, v)| rx + tx > v) {
+                    best = Some((self.ifaces.len(), rx + tx));
                 }
-            })
-            .collect();
-        list.sort_by(|a, b| b.up.cmp(&a.up).then_with(|| a.alias.cmp(&b.alias)));
-        // a stale config may switch off everything that exists: then count all of them
-        if !list.iter().any(|i| i.enabled) {
-            for i in &mut list {
-                i.enabled = true;
             }
+            let (ip, ssid, wifi) = details.remove(&s.luid).unwrap_or_default();
+            self.ifaces.push(NetIface {
+                luid: s.luid, guid: s.guid, alias: s.alias, description: s.description,
+                kind: s.kind, up: s.up, rx_bps: rx as f64 / dt, tx_bps: tx as f64 / dt,
+                ip, ssid, wifi, mac: s.mac, speed: s.speed, enabled,
+            });
         }
-        // totals over the enabled interfaces
-        let mut drx = 0u64;
-        let mut dtx = 0u64;
-        let mut best: Option<(u64, u64, String)> = None;
-        for i in &list {
-            if !i.enabled || !i.up {
-                continue;
-            }
-            let (_, _, a, b) = rates.get(&i.luid).cloned().unwrap_or_default();
-            drx += a;
-            dtx += b;
-            if best.as_ref().map(|(_, v, _)| a + b > *v).unwrap_or(true) {
-                best = Some((i.luid, a + b, i.alias.clone()));
-            }
-        }
-        if self.prev.is_some() {
-            let dt = now.duration_since(self.prev.as_ref().unwrap().1).as_secs_f64().max(0.001);
-            self.rx_bps = drx as f64 / dt;
-            self.tx_bps = dtx as f64 / dt;
-            self.total_rx += drx;
-            self.total_tx += dtx;
-        }
-        if let Some((luid, v, alias)) = best {
-            // keep the previous choice while nothing is flowing
-            if v > 0 || self.busiest.as_ref().map_or(true, |(l, _)| !list.iter().any(|i| i.luid == *l && i.enabled && i.up)) {
-                self.busiest = Some((luid, alias));
+        self.prev = counters;
+        self.rx_bps = drx as f64 / dt;
+        self.tx_bps = dtx as f64 / dt;
+        self.total_rx += drx;
+        self.total_tx += dtx;
+        if let Some((idx, v)) = best {
+            // Keep the previous choice while nothing is flowing.
+            if v > 0 || self.busiest.as_ref().is_none_or(|(l, _)| !self.ifaces.iter().any(|i| i.luid == *l && i.enabled && i.up)) {
+                let i = &self.ifaces[idx];
+                self.busiest = Some((i.luid, i.alias.clone()));
             }
         } else {
             self.busiest = None;
         }
-        self.ifaces = list;
-        self.prev = Some((cur, now));
     }
 
     /// Resolve IPv4 of every interface, the Wi-Fi network names, and the busiest interface for
@@ -256,7 +228,7 @@ impl Net {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if self.addr_rx.is_none() && self.addr_at.map_or(true, |t| t.elapsed().as_secs() >= 3) {
+        if self.addr_rx.is_none() && self.addr_at.is_none_or(|t| t.elapsed().as_secs() >= 3) {
             self.addr_at = Some(Instant::now());
             let (tx, rx) = std::sync::mpsc::channel();
             if std::thread::Builder::new().name("net-addr".into()).spawn(move || drop(tx.send((ipv4_table(), wifi_info())))).is_ok() {
@@ -285,7 +257,7 @@ impl Net {
 }
 
 /// luid -> the IPv4 addresses of every adapter, comma separated.
-pub fn ipv4_table() -> HashMap<u64, String> {
+fn ipv4_table() -> HashMap<u64, String> {
     let mut out = HashMap::new();
     unsafe {
         let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
@@ -427,13 +399,61 @@ pub fn watch(hwnd: HWND) {
     unsafe extern "system" fn changed(_ctx: *const core::ffi::c_void, _row: *const MIB_IPINTERFACE_ROW, _kind: MIB_NOTIFICATION_TYPE) {
         let h = WATCH_HWND.load(Ordering::Relaxed);
         if h != 0 {
-            let _ = PostMessageW(HWND(h as *mut _), WM_APP_NET, WPARAM(0), LPARAM(0));
+            // The hidden window owns the subscription. No callback pointer escapes this call.
+            let _ = unsafe { PostMessageW(Some(HWND(h as *mut _)), WM_APP_NET, WPARAM(0), LPARAM(0)) };
         }
     }
     WATCH_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
     let mut handle = HANDLE::default();
-    let r = unsafe { NotifyIpInterfaceChange(AF_UNSPEC, Some(changed), None, true, &mut handle) };
+    let r = unsafe { NotifyIpInterfaceChange(AF_UNSPEC, Some(changed), None, 1, &mut handle) };
     if r != ERROR_SUCCESS {
         crate::util::log(&format!("net: NotifyIpInterfaceChange failed: {}", r.0));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn sample(luid: u64, rx: u64, tx: u64, up: bool) -> IfaceSample {
+        IfaceSample { luid, alias: format!("NIC{luid}"), rx, tx, up, ..Default::default() }
+    }
+
+    #[test]
+    fn rates_and_totals_only_count_enabled_connected_interfaces() {
+        let mut net = Net { disabled: vec!["NIC2".into()], ..Default::default() };
+        let t = Instant::now();
+        net.apply_sample(vec![sample(2, 100, 50, true), sample(1, 200, 80, true), sample(3, 5, 6, false)], t);
+        assert_eq!((net.total_rx, net.total_tx), (0, 0));
+        net.ifaces[0].ip = "192.0.2.1".into();
+        net.apply_sample(vec![sample(3, 500, 60, false), sample(2, 800, 70, true), sample(1, 400, 180, true)], t + Duration::from_secs(2));
+        assert_eq!((net.rx_bps, net.tx_bps), (100.0, 50.0));
+        assert_eq!((net.total_rx, net.total_tx), (200, 100));
+        assert_eq!(net.ifaces[0].ip, "192.0.2.1");
+        assert_eq!(net.ifaces[1].rx_bps, 350.0);
+        assert_eq!(net.busiest.as_ref().map(|v| v.0), Some(1));
+        // A reset or a new interface cannot produce a traffic spike.
+        net.apply_sample(vec![sample(1, 0, 0, true), sample(4, 999, 999, true)], t + Duration::from_secs(3));
+        assert_eq!((net.rx_bps, net.tx_bps), (0.0, 0.0));
+        assert_eq!((net.total_rx, net.total_tx), (200, 100));
+        assert!(!net.prev.contains_key(&2));
+    }
+
+    #[test]
+    fn stale_exclusions_and_idle_title_keep_the_original_fallbacks() {
+        let mut net = Net { disabled: vec!["NIC1".into(), "NIC2".into()], ..Default::default() };
+        let t = Instant::now();
+        net.apply_sample(vec![sample(1, 0, 0, true), sample(2, 0, 0, true)], t);
+        let next = || vec![sample(1, 10, 0, true), sample(2, 0, 20, true)];
+        net.apply_sample(next(), t + Duration::from_secs(1));
+        assert_eq!((net.total_rx, net.total_tx), (10, 20));
+        assert!(net.ifaces.iter().all(|i| i.enabled));
+        net.apply_sample(next(), t + Duration::from_secs(2));
+        assert_eq!(net.busiest.as_ref().map(|v| v.0), Some(2));
+        net.apply_sample(vec![sample(1, 10, 0, true)], t + Duration::from_secs(3));
+        assert_eq!(net.busiest.as_ref().map(|v| v.0), Some(1));
+        net.apply_sample(Vec::new(), t + Duration::from_secs(4));
+        assert!(net.busiest.is_none() && net.prev.is_empty());
     }
 }

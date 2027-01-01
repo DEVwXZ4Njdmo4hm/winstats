@@ -3,9 +3,7 @@
 //! N calls, as LibreHardwareMonitor reads them. On Windows 7 (no D3DKMT perf data) this is the
 //! only GPU sensor source. Every call is optional; a failing one only leaves its value empty.
 
-use super::gpuperf::Perf;
-use windows::Win32::Foundation::HMODULE;
-use windows::core::PCSTR;
+use super::{DriverContext, driver_symbol, gpuperf::Perf};
 
 type Context = *mut core::ffi::c_void;
 
@@ -109,7 +107,6 @@ const ODN_HOTSPOT: i32 = 7;
 
 type MallocCb = unsafe extern "system" fn(i32) -> *mut core::ffi::c_void;
 type FnCreate = unsafe extern "C" fn(MallocCb, i32, *mut Context) -> i32;
-type FnDestroy = unsafe extern "C" fn(Context) -> i32;
 type FnCount = unsafe extern "C" fn(Context, *mut i32) -> i32;
 type FnInfo = unsafe extern "C" fn(Context, *mut AdapterInfo, i32) -> i32;
 type FnCaps = unsafe extern "C" fn(Context, i32, *mut i32, *mut i32, *mut i32) -> i32;
@@ -153,8 +150,8 @@ struct PmLog {
 }
 
 impl PmLog {
-    fn new() -> Box<Self> {
-        Box::new(Self { size: std::mem::size_of::<Self>() as i32, sensors: [[0; 2]; 256] })
+    fn new() -> Self {
+        Self { size: size_of::<Self>() as i32, sensors: [[0; 2]; 256] }
     }
 
     fn get(&self, sensor: usize) -> Option<i32> {
@@ -177,18 +174,18 @@ const PM_BUS_LANES: usize = 41;
 const PM_ASIC_POWER: usize = 23;
 const PM_BOARD_POWER: usize = 73;
 
-/// ADL hands out memory through this callback; the few small blocks are never freed.
+/// ADL requires an allocator for variable-sized output. The queries below supply
+/// their own fixed-size buffers and do not request driver-allocated results.
 unsafe extern "system" fn adl_malloc(size: i32) -> *mut core::ffi::c_void {
     use windows::Win32::System::Memory::{GetProcessHeap, HEAP_ZERO_MEMORY, HeapAlloc};
-    match GetProcessHeap() {
-        Ok(h) => HeapAlloc(h, HEAP_ZERO_MEMORY, size.max(1) as usize),
+    match unsafe { GetProcessHeap() } {
+        Ok(h) => unsafe { HeapAlloc(h, HEAP_ZERO_MEMORY, size.max(1) as usize) },
         Err(_) => std::ptr::null_mut(),
     }
 }
 
 pub struct Amd {
-    ctx: Context,
-    destroy: Option<FnDestroy>,
+    ctx: DriverContext,
     temp5: Option<FnTemp5>,
     activity: Option<FnActivity>,
     fan5: Option<FnFan5>,
@@ -203,43 +200,26 @@ pub struct Amd {
     gpus: Vec<(i32, i32, i32)>,
 }
 
-// The context is made with ADL_THREADING_LOCKED (the 1 passed to ADL2_Main_Control_Create):
-// ADL serialises the calls itself, so the handle may move to another thread.
-unsafe impl Send for Amd {}
-
-impl Drop for Amd {
-    fn drop(&mut self) {
-        if let Some(f) = self.destroy {
-            unsafe { f(self.ctx) };
-        }
-    }
-}
-
-unsafe fn sym<T: Copy>(lib: HMODULE, name: &[u8]) -> Option<T> {
-    let f = windows::Win32::System::LibraryLoader::GetProcAddress(lib, PCSTR(name.as_ptr()))?;
-    Some(std::mem::transmute_copy(&f))
-}
-
 impl Amd {
     pub fn new() -> Option<Self> {
-        #[cfg(target_pointer_width = "64")]
-        let Some(lib) = crate::util::load_system_dll(windows::core::w!("atiadlxx.dll")) else {
+        let Some(module) = crate::util::load_driver_dll(&crate::util::system_file("atiadlxx.dll")?) else {
             crate::log!("adl: atiadlxx.dll not found");
             return None;
         };
-        #[cfg(not(target_pointer_width = "64"))]
-        let lib = crate::util::load_system_dll(windows::core::w!("atiadlxy.dll")).or_else(|| crate::util::load_system_dll(windows::core::w!("atiadlxx.dll")))?;
         unsafe {
-            let create: FnCreate = sym(lib, b"ADL2_Main_Control_Create\0")?;
-            let count: FnCount = sym(lib, b"ADL2_Adapter_NumberOfAdapters_Get\0")?;
-            let info: FnInfo = sym(lib, b"ADL2_Adapter_AdapterInfo_Get\0")?;
-            let caps: Option<FnCaps> = sym(lib, b"ADL2_Overdrive_Caps\0");
+            let lib = *module;
+            let create: FnCreate = driver_symbol(lib, c"ADL2_Main_Control_Create")?;
+            let close = driver_symbol(lib, c"ADL2_Main_Control_Destroy")?;
+            let count: FnCount = driver_symbol(lib, c"ADL2_Adapter_NumberOfAdapters_Get")?;
+            let info: FnInfo = driver_symbol(lib, c"ADL2_Adapter_AdapterInfo_Get")?;
+            let caps: Option<FnCaps> = driver_symbol(lib, c"ADL2_Overdrive_Caps");
             let mut ctx: Context = std::ptr::null_mut();
             let rc = create(adl_malloc, 1, &mut ctx);
             if rc != 0 || ctx.is_null() {
                 crate::log!("adl: ADL2_Main_Control_Create failed: {rc}");
                 return None;
             }
+            let context = DriverContext { handle: ctx, close, _module: module };
             let mut n = 0i32;
             if count(ctx, &mut n) != 0 || n <= 0 || n > 256 {
                 crate::log!("adl: no adapters ({n})");
@@ -274,18 +254,17 @@ impl Amd {
                 return None;
             }
             Some(Self {
-                ctx,
-                destroy: sym(lib, b"ADL2_Main_Control_Destroy\0"),
-                temp5: sym(lib, b"ADL2_Overdrive5_Temperature_Get\0"),
-                activity: sym(lib, b"ADL2_Overdrive5_CurrentActivity_Get\0"),
-                fan5: sym(lib, b"ADL2_Overdrive5_FanSpeed_Get\0"),
-                power6: sym(lib, b"ADL2_Overdrive6_CurrentPower_Get\0"),
-                temp_n: sym(lib, b"ADL2_OverdriveN_Temperature_Get\0"),
-                status_n: sym(lib, b"ADL2_OverdriveN_PerformanceStatus_Get\0"),
-                fan_n: sym(lib, b"ADL2_OverdriveN_FanControl_Get\0"),
-                core_levels_n: sym(lib, b"ADL2_OverdriveN_SystemClocks_Get\0"),
-                mem_levels_n: sym(lib, b"ADL2_OverdriveN_MemoryClocks_Get\0"),
-                pmlog: sym(lib, b"ADL2_New_QueryPMLogData_Get\0"),
+                ctx: context,
+                temp5: driver_symbol(lib, c"ADL2_Overdrive5_Temperature_Get"),
+                activity: driver_symbol(lib, c"ADL2_Overdrive5_CurrentActivity_Get"),
+                fan5: driver_symbol(lib, c"ADL2_Overdrive5_FanSpeed_Get"),
+                power6: driver_symbol(lib, c"ADL2_Overdrive6_CurrentPower_Get"),
+                temp_n: driver_symbol(lib, c"ADL2_OverdriveN_Temperature_Get"),
+                status_n: driver_symbol(lib, c"ADL2_OverdriveN_PerformanceStatus_Get"),
+                fan_n: driver_symbol(lib, c"ADL2_OverdriveN_FanControl_Get"),
+                core_levels_n: driver_symbol(lib, c"ADL2_OverdriveN_SystemClocks_Get"),
+                mem_levels_n: driver_symbol(lib, c"ADL2_OverdriveN_MemoryClocks_Get"),
+                pmlog: driver_symbol(lib, c"ADL2_New_QueryPMLogData_Get"),
                 gpus,
             })
         }
@@ -301,7 +280,7 @@ impl Amd {
             return None;
         }
         let mut d = PmLog::new();
-        if unsafe { f(self.ctx, idx, &mut *d) } != 0 {
+        if unsafe { f(self.ctx.handle, idx, &mut d) } != 0 {
             return None;
         }
         d.get(PM_ACTIVITY_GFX).filter(|v| (0..=100).contains(v)).map(|v| v as f32 / 100.0)
@@ -310,7 +289,7 @@ impl Amd {
     /// Raw answers of every call for the first GPU (`winstats --diag`).
     pub fn probe(&self) -> String {
         let Some(&(bus, idx, version)) = self.gpus.first() else { return "no GPU".into() };
-        let ctx = self.ctx;
+        let ctx = self.ctx.handle;
         let mut out = format!("bus {bus} index {idx} overdrive {version}\n");
         unsafe {
             if let Some(f) = self.temp5 {
@@ -357,7 +336,7 @@ impl Amd {
             if let Some(f) = self.pmlog {
                 let mut d = PmLog::new();
                 let t = std::time::Instant::now();
-                let rc = f(ctx, idx, &mut *d);
+                let rc = f(ctx, idx, &mut d);
                 out += &format!("pmlog: rc {rc} in {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
                 for (i, s) in d.sensors.iter().enumerate() {
                     if s[0] != 0 {
@@ -386,7 +365,7 @@ impl Amd {
             None => None,
         };
         let Some(&(_, idx, version)) = gpu else { return };
-        let ctx = self.ctx;
+        let ctx = self.ctx.handle;
         let celsius = |milli: i32| -> Option<f32> {
             let c = milli as f32 / 1000.0;
             // a missing sensor reads as thousands of degrees on some cards
@@ -419,7 +398,7 @@ impl Amd {
                     let mut s = OdnStatus::default();
                     if f(ctx, idx, &mut s) == 0 {
                         // 10 kHz units
-                        let mhz = |v: i32| (v > 0 && v < 5_000_000).then(|| (v / 100) as u32);
+                        let mhz = |v: i32| (v > 0 && v < 5_000_000).then_some((v / 100) as u32);
                         // the top of the clock tables is the maximum, beside the current one
                         let top = |f: Option<FnLevelsN>| -> Option<u32> {
                             let f = f?;
@@ -456,7 +435,7 @@ impl Amd {
             // Overdrive 8 (RDNA): the sensor log, where the older calls fail
             if let (true, Some(f)) = (version >= 8, self.pmlog) {
                 let mut d = PmLog::new();
-                if f(ctx, idx, &mut *d) == 0 {
+                if f(ctx, idx, &mut d) == 0 {
                     let deg = |s: usize| d.get(s).filter(|v| (1..150).contains(v)).map(|v| v as f32);
                     p.temp = p.temp.or_else(|| deg(PM_TEMP_EDGE));
                     p.hotspot = deg(PM_TEMP_HOTSPOT).filter(|h| Some(*h) != p.temp).or(p.hotspot);
@@ -467,7 +446,7 @@ impl Amd {
                     if let Some(v) = d.get(PM_FAN_PCT).filter(|v| (0..=100).contains(v)) {
                         p.fan_pct = Some(v as u32);
                     }
-                    // the log says which sensors exist: its 0 is a stopped fan
+                    // The log marks supported sensors, so zero means a stopped fan.
                     p.set_fans(d.get(PM_FAN_RPM).filter(|v| *v >= 0).map(|v| v as u32), true);
                     if p.power_w.is_none() {
                         let w = |s: usize| d.get(s).filter(|v| (1..1500).contains(v)).map(|v| v as f32);
@@ -482,7 +461,7 @@ impl Amd {
                 let mut a = Activity { size: std::mem::size_of::<Activity>() as i32, ..Default::default() };
                 if f(ctx, idx, &mut a) == 0 {
                     // clocks in units of 10 kHz
-                    let mhz = |v: i32| (v > 0 && v < 5_000_000).then(|| (v / 100) as u32);
+                    let mhz = |v: i32| (v > 0 && v < 5_000_000).then_some((v / 100) as u32);
                     if p.core_mhz.is_none() {
                         p.core_mhz = mhz(a.engine_clock);
                     }
@@ -490,7 +469,7 @@ impl Amd {
                         p.mem_mhz = mhz(a.memory_clock);
                     }
                     // bus speed in MT/s per lane: 2500, 5000, 8000, 16000, 32000
-                    let gen = match a.current_bus_speed {
+                    let pcie_gen = match a.current_bus_speed {
                         2500 => Some(1),
                         5000 => Some(2),
                         8000 => Some(3),
@@ -498,7 +477,7 @@ impl Amd {
                         32000 => Some(5),
                         _ => None,
                     };
-                    if let (Some(g), true) = (gen, (1..=32).contains(&a.current_bus_lanes)) {
+                    if let Some(g) = pcie_gen && (1..=32).contains(&a.current_bus_lanes) {
                         p.pcie_gen = Some(g);
                         p.pcie_width = Some(a.current_bus_lanes as u32);
                         if (1..=32).contains(&a.maximum_bus_lanes) {

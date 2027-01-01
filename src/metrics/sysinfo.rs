@@ -99,17 +99,12 @@ fn base_clock() -> Option<u32> {
     v.iter().map(|p| p.max_mhz).max().filter(|m| *m > 0)
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::__cpuid_count;
-    #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::__cpuid_count;
-    let r = unsafe { __cpuid_count(leaf, sub) };
+    let r = __cpuid_count(leaf, sub);
     (r.eax, r.ebx, r.ecx, r.edx)
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn boost_clock() -> Option<u32> {
     // leaf 0x16 (processor frequency information) exists on Intel since Skylake
     let (max_leaf, ..) = cpuid(0, 0);
@@ -121,12 +116,6 @@ fn boost_clock() -> Option<u32> {
     (max > 0).then_some(max)
 }
 
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-fn boost_clock() -> Option<u32> {
-    None
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn features() -> String {
     // four at most: the two newest vector extensions, virtualization, the 64-bit mode, then
     // AES when there is room; named as in the full CPU-Z style list
@@ -154,23 +143,10 @@ fn features() -> String {
     v.join(" · ")
 }
 
-/// The short line on ARM: Neon and the crypto extensions where present.
-#[cfg(target_arch = "aarch64")]
-fn features() -> String {
-    let have = arm_features();
-    [("VFP/Neon", "NEON"), ("Arm V8 Crypto", "AES/SHA")].iter().filter(|(full, _)| have.contains(full)).map(|(_, short)| *short).collect::<Vec<_>>().join(" · ")
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-fn features() -> String {
-    String::new()
-}
-
 /// The instruction sets exactly as CPU-Z 2.x lists them (its own closed set and order, checked
 /// against cpuz_x64.exe): "MMX, SSE (1, 2, 3, 4.1, 4.2), SSSE3, EM64T, VT-x, AES, AVX, AVX2,
 /// FMA3". The 64-bit mode is EM64T on Intel and x86-64 on AMD and the rest; "(+)" marks AMD's
 /// extended MMX / 3DNow!.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn all_features() -> String {
     let (max_leaf, vb, vc, vd) = cpuid(0, 0);
     let intel = [vb, vd, vc].iter().flat_map(|r| r.to_le_bytes()).collect::<Vec<u8>>() == b"GenuineIntel";
@@ -221,44 +197,9 @@ fn all_features() -> String {
     out.join(", ")
 }
 
-/// ARM (Snapdragon and the like), named as CPU-Z for ARM64 lists them, from what Windows
-/// reports through IsProcessorFeaturePresent; a feature an older Windows does not know reads
-/// as absent.
-#[cfg(target_arch = "aarch64")]
-const ARM_FEATURES: &[(u32, &str)] = &[
-    (19, "VFP/Neon"),
-    (31, "Arm V8 CRC32"),
-    (30, "Arm V8 Crypto"),
-    (43, "Arm V8.2 DP"),
-    (34, "Arm V8.1 Atomic"),
-    (45, "Arm V8.3 LRCPC"),
-    (44, "Arm V8.3 JSCVT"),
-];
-
-#[cfg(target_arch = "aarch64")]
-fn arm_features() -> Vec<&'static str> {
-    ARM_FEATURES.iter().filter(|(id, _)| unsafe { IsProcessorFeaturePresent(PROCESSOR_FEATURE_ID(*id)) }.as_bool()).map(|(_, n)| *n).collect()
-}
-
-#[cfg(target_arch = "aarch64")]
-fn all_features() -> String {
-    std::iter::once("ARM64").chain(arm_features()).collect::<Vec<_>>().join(", ")
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
-fn all_features() -> String {
-    String::new()
-}
-
 /// CPUID leaf 1, ECX bit 31: set by every hypervisor for the OS it runs.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 fn hypervisor() -> bool {
     cpuid(1, 0).2 >> 31 & 1 == 1
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-fn hypervisor() -> bool {
-    false
 }
 
 fn virtualization() -> Option<bool> {

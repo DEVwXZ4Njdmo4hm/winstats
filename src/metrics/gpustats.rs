@@ -8,20 +8,20 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION};
-use windows::core::{s, w};
+use windows::core::w;
 
 /// D3DKMT_QUERYSTATISTICS_TYPE values
 const QUERY_ADAPTER: u32 = 0;
 const QUERY_NODE: u32 = 5;
 const QUERY_PROCESS_NODE: u32 = 6;
 
-/// D3DKMT_QUERYSTATISTICS_RESULT: the union is this large on every architecture
+/// Size of the D3DKMT_QUERYSTATISTICS_RESULT union.
 const RESULT_SIZE: usize = 0x308;
-/// Type, AdapterLuid, then the process handle (pointer aligned) and the result (8 aligned)
-const HANDLE_AT: usize = if cfg!(target_pointer_width = "64") { 16 } else { 12 };
-const RESULT_AT: usize = if cfg!(target_pointer_width = "64") { 24 } else { 16 };
+/// x64 layout: Type, AdapterLuid, then the 8-byte aligned process handle and result.
+const HANDLE_AT: usize = 16;
+const RESULT_AT: usize = 24;
 /// the query union after the result: the node id
 const NODE_AT: usize = RESULT_AT + RESULT_SIZE;
 
@@ -43,23 +43,31 @@ impl GpuStats {
     /// None when gdi32 has no D3DKMTQueryStatistics or no adapter reports any node.
     pub fn new(luids: &[u64]) -> Option<Self> {
         let query: QueryFn = unsafe {
-            let gdi = LoadLibraryW(w!("gdi32.dll")).ok()?;
-            std::mem::transmute(GetProcAddress(gdi, s!("D3DKMTQueryStatistics"))?)
+            // GDI is statically imported by the renderer and stays loaded for the process.
+            let gdi = GetModuleHandleW(w!("gdi32.dll")).ok()?;
+            super::driver_symbol(gdi, c"D3DKMTQueryStatistics")?
         };
         let mut s = Self { query, adapters: Vec::new(), nodes: HashMap::new(), nodes_at: None, procs: HashMap::new(), procs_at: None };
+        s.reset_adapters(luids);
+        (!s.adapters.is_empty()).then_some(s)
+    }
+
+    fn reset_adapters(&mut self, luids: &[u64]) {
+        // A hot-plug can leave no working adapters. Discard old baselines even in that case.
+        self.adapters.clear();
+        self.nodes.clear();
+        self.nodes_at = None;
+        self.procs.clear();
+        self.procs_at = None;
         for &luid in luids {
             // D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION: NbSegments, NodeCount
-            if let Some(b) = s.run(QUERY_ADAPTER, luid, HANDLE::default(), 0) {
+            if let Some(b) = self.run(QUERY_ADAPTER, luid, HANDLE::default(), 0) {
                 let nodes = u32::from_ne_bytes(b[RESULT_AT + 4..RESULT_AT + 8].try_into().unwrap());
                 if nodes > 0 && nodes < 256 {
-                    s.adapters.push((luid, nodes));
+                    self.adapters.push((luid, nodes));
                 }
             }
         }
-        if s.adapters.is_empty() {
-            return None;
-        }
-        Some(s)
     }
 
     /// One query; the whole structure on success.
@@ -85,7 +93,7 @@ impl GpuStats {
         let dt = self.nodes_at.map(|t| now.duration_since(t).as_secs_f64() * 1e7).filter(|dt| *dt > 0.0);
         self.nodes_at = Some(now);
         let mut out = HashMap::new();
-        for &(luid, count) in &self.adapters.clone() {
+        for &(luid, count) in &self.adapters {
             let mut best: Option<f32> = None;
             for node in 0..count {
                 let Some(b) = self.run(QUERY_NODE, luid, HANDLE::default(), node) else { continue };
@@ -148,7 +156,7 @@ struct Shared {
     /// processes to read (GPU popup open); empty: adapters only
     pids: Vec<u32>,
     by_pid: HashMap<(u32, u64), f32>,
-    /// the adapters to read from now on, when they changed
+    /// Only the latest list matters when several changes happen during a driver read.
     luids: Option<Vec<u64>>,
 }
 
@@ -156,38 +164,52 @@ struct Shared {
 /// their own thread once a second, the UI takes the last results.
 pub struct GpuStatsWorker {
     st: std::sync::Arc<std::sync::Mutex<Shared>>,
+    // Dropping the sole sender interrupts the sleep without blocking the UI on a driver.
+    _stop: std::sync::mpsc::Sender<()>,
 }
 
 impl GpuStatsWorker {
     pub fn start(mut stats: GpuStats) -> Self {
         let st = std::sync::Arc::new(std::sync::Mutex::new(Shared::default()));
         let shared = st.clone();
+        let (stop, closed) = std::sync::mpsc::channel();
         let _ = std::thread::Builder::new().name("gpu-load".into()).spawn(move || loop {
             let changed = shared.lock().unwrap().luids.take();
-            if let Some(new) = changed.and_then(|l| GpuStats::new(&l)) {
-                stats = new;
+            if let Some(luids) = changed {
+                stats.reset_adapters(&luids);
             }
             let loads = stats.loads();
             let pids = {
                 let mut s = shared.lock().unwrap();
+                if s.luids.is_some() {
+                    continue;
+                }
                 s.loads = loads;
                 s.pids.clone()
             };
-            if pids.is_empty() {
+            if pids.is_empty() || stats.adapters.is_empty() {
                 stats.procs.clear();
                 stats.procs_at = None;
             } else {
                 let by_pid = stats.by_pid(pids.into_iter());
-                shared.lock().unwrap().by_pid = by_pid;
+                let mut s = shared.lock().unwrap();
+                if s.luids.is_none() && !s.pids.is_empty() {
+                    s.by_pid = by_pid;
+                }
             }
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            if closed.recv_timeout(std::time::Duration::from_secs(1)) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                break;
+            }
         });
-        Self { st }
+        Self { st, _stop: stop }
     }
 
-    /// The graphics adapters changed.
+    /// Drop stale display data now and query the new node counts on the worker thread.
     pub fn set_adapters(&self, luids: Vec<u64>) {
-        self.st.lock().unwrap().luids = Some(luids);
+        let mut s = self.st.lock().unwrap();
+        s.loads.clear();
+        s.by_pid.clear();
+        s.luids = Some(luids);
     }
 
     /// Load per adapter LUID from the last read.
@@ -204,4 +226,31 @@ impl GpuStatsWorker {
         s.pids = pids;
         s.by_pid.clone()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn load_worker_exits_on_drop() {
+    unsafe extern "system" fn unused_query(_: *mut u8) -> i32 { -1 }
+    let stats = GpuStats {
+        query: unused_query, adapters: Vec::new(), nodes: HashMap::new(), nodes_at: None,
+        procs: HashMap::new(), procs_at: None,
+    };
+    let worker = GpuStatsWorker::start(stats);
+    let state = std::sync::Arc::downgrade(&worker.st);
+    drop(worker);
+    super::assert_worker_released(&state);
+}
+
+#[test]
+fn unplugging_the_last_adapter_resets_load_baselines() {
+    unsafe extern "system" fn no_adapter(_: *mut u8) -> i32 { -1 }
+    let mut stats = GpuStats {
+        query: no_adapter, adapters: vec![(7, 1)], nodes: HashMap::from([((7, 0), 42)]), nodes_at: Some(Instant::now()),
+        procs: HashMap::from([((99, 7, 0), 11)]), procs_at: Some(Instant::now()),
+    };
+    stats.reset_adapters(&[8]);
+    assert!(stats.adapters.is_empty());
+    assert!(stats.nodes.is_empty() && stats.nodes_at.is_none());
+    assert!(stats.procs.is_empty() && stats.procs_at.is_none());
 }

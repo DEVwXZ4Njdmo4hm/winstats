@@ -8,7 +8,8 @@ use crate::metrics::MetricsData;
 use crate::util::{pcwstr, wide};
 use crate::widgets::Theme;
 use std::collections::HashSet;
-use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, RECT};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HINSTANCE, HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -79,7 +80,7 @@ impl ChartWindow {
                 let r = mi.rcWork;
                 (r.left + ((r.right - r.left) - w).max(0) / 2, r.top + ((r.bottom - r.top) - h).max(0) / 2)
             };
-            let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), pcwstr(&cls), pcwstr(&title), WS_OVERLAPPEDWINDOW, x, y, w, h, None, None, self.hinstance, None) };
+            let hwnd = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), pcwstr(&cls), pcwstr(&title), WS_OVERLAPPEDWINDOW, x, y, w, h, None, None, Some(self.hinstance), None) };
             let Ok(hwnd) = hwnd else {
                 crate::log!("chart window: CreateWindowExW failed");
                 return;
@@ -111,7 +112,7 @@ impl ChartWindow {
     pub fn invalidate(&mut self) {
         self.dirty = true;
         unsafe {
-            let _ = InvalidateRect(self.hwnd, None, false);
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
@@ -196,7 +197,6 @@ impl ChartWindow {
             anim_bg: Vec::new(),
             phase: 0.0,
             max_rows: None,
-            ping_edit: None,
             flipped: &self.flipped,
             fold_open: false,
             fold: Vec::new(),

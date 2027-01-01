@@ -12,7 +12,9 @@ pub struct MemModule {
     pub speed: u32,
     /// configured speed, MT/s (0 when the table does not carry it)
     pub configured_speed: u32,
+    #[expect(dead_code, reason = "The --diag report includes this through Debug")]
     pub manufacturer: String,
+    #[expect(dead_code, reason = "The --diag report includes this through Debug")]
     pub part: String,
     pub size: u64,
 }

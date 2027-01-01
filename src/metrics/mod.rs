@@ -3,7 +3,6 @@ pub mod battery;
 pub mod controls;
 pub mod cpu;
 pub mod disks;
-pub mod dns;
 pub mod displays;
 pub mod drives;
 pub mod emi;
@@ -18,7 +17,6 @@ pub mod mem;
 pub mod net;
 pub mod npu;
 pub mod nvidia;
-pub mod ping;
 pub mod pdh;
 pub mod processes;
 pub mod quick;
@@ -26,17 +24,54 @@ pub mod sleepdrain;
 pub mod smbios;
 pub mod sysinfo;
 
-use crate::util::{pcwstr, wide};
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
-use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+/// Workers release their state asynchronously when the owning collector is replaced.
+#[cfg(test)]
+fn assert_worker_released<T>(state: &std::sync::Weak<T>) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while state.strong_count() != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(state.strong_count(), 0, "worker retained state after drop");
+}
+
+/// Resolve an optional entry point in a GPU driver library.
+///
+/// # Safety
+/// The caller must keep the module loaded and use the exact function signature
+/// and calling convention of the named export for `T`.
+unsafe fn driver_symbol<T: Copy>(module: windows::Win32::Foundation::HMODULE, name: &std::ffi::CStr) -> Option<T> {
+    use windows::Win32::System::LibraryLoader::GetProcAddress;
+    use windows::core::PCSTR;
+
+    const { assert!(size_of::<T>() == size_of::<usize>()) }
+    let address = unsafe { GetProcAddress(module, PCSTR(name.as_ptr().cast())) }?;
+    // GetProcAddress erases the function type. The caller supplies the driver's ABI.
+    Some(unsafe { std::mem::transmute_copy(&address) })
+}
+
+/// AMD ADL2 and Intel IGCL each return a context with a matching close function.
+/// Close the context first, including on early exits during device enumeration.
+struct DriverContext {
+    handle: *mut core::ffi::c_void,
+    close: unsafe extern "C" fn(*mut core::ffi::c_void) -> i32,
+    _module: windows::core::Owned<windows::Win32::Foundation::HMODULE>,
+}
+
+impl Drop for DriverContext {
+    fn drop(&mut self) {
+        // The module stays loaded through this call and is released by Owned afterwards.
+        unsafe { (self.close)(self.handle) };
+    }
+}
 
 /// samples kept per history chart: a stretched chart on a vertical taskbar shows a few minutes
 pub const HISTORY: usize = 360;
 
 /// Everything the widgets and the popups read: current values, histories, hardware lists.
-/// Filled by the local collector (`Metrics`) or by a remote agent's snapshots; the drawing code
-/// does not know which.
 #[derive(Default, Clone)]
 pub struct MetricsData {
     pub mem: mem::Mem,
@@ -54,7 +89,7 @@ pub struct MetricsData {
     /// OS index of each displayed core (display order may group P-cores first)
     pub cpu_ids: Vec<u16>,
     pub cpu_sockets: usize,
-    /// model name per socket (local only; drawn when there are several)
+    /// model name per socket (drawn when there are several)
     pub cpu_socket_names: Vec<String>,
     pub cpu_history: VecDeque<f32>,
     /// samples taken so far (one per history push): a held popup chart counts what it skipped
@@ -75,27 +110,6 @@ pub struct MetricsData {
     /// every hardware interface with its own rate (refreshed while the popup is open)
     pub net_ifaces: Vec<net::NetIface>,
     pub net_history: VecDeque<(f32, f32)>,
-    /// host the latency probe targets; empty = no probe (remote machines)
-    pub net_ping_host: String,
-    /// ms, from the ICMP probe while the popup is open
-    pub net_latency: Option<f32>,
-    pub net_jitter: Option<f32>,
-    /// the second ping target and its readings (empty = none)
-    pub net_ping_host2: String,
-    pub net_latency2: Option<f32>,
-    pub net_jitter2: Option<f32>,
-    /// DNS of the active interface (local, read while the network popup is open)
-    pub dns: Option<dns::DnsState>,
-    /// a DNS change is being applied (elevated command running)
-    pub dns_busy: bool,
-    /// the user's own servers for the Custom choice (from the config)
-    pub dns_custom: String,
-    /// DNS response times (ms, None = no answer), measured when the network popup opens
-    pub dns_speed: Vec<(std::net::IpAddr, Option<f32>)>,
-    /// that measurement is still going
-    pub dns_speed_running: bool,
-    /// DNS is intercepted on this network (an address without a server answered)
-    pub dns_intercepted: Option<bool>,
     /// WinStats keeps the PC and screen awake
     pub keep_awake: bool,
     /// screen-off timeouts of the power plan, seconds (on AC, on battery)
@@ -105,8 +119,6 @@ pub struct MetricsData {
     pub disk_read: f64,
     pub disk_write: f64,
     pub disk_history: VecDeque<(f32, f32)>,
-    pub disk_free: u64,
-    pub disk_total: u64,
     pub drives: Vec<drives::Drive>,
     pub gpu: Option<f32>,
     pub gpu_history: VecDeque<f32>,
@@ -121,7 +133,7 @@ pub struct MetricsData {
     /// load of each kind of engine of the primary adapter, 0..1, in a fixed order; empty without
     /// the GPU Engine counters
     pub gpu_engines: Vec<(gpu::Engine, f32)>,
-    /// load of the busiest NPU / compute accelerator, 0..1 (local only)
+    /// load of the busiest NPU / compute accelerator, 0..1
     pub npu: Option<f32>,
     pub npu_history: VecDeque<f32>,
     /// their memory in use along `npu_history`, 0..1 (see `npu::mem_fraction`)
@@ -142,9 +154,9 @@ pub struct MetricsData {
     pub vram_total: u64,
     pub battery: Option<battery::Battery>,
     pub battery_detail: Option<battery::BatteryDetail>,
-    /// full battery / power telemetry from the power worker (local machine only)
+    /// full battery / power telemetry from the power worker
     pub power_tel: Option<std::sync::Arc<power::Telemetry>>,
-    /// battery level and power on a 30 s grid, oldest first (local machine only)
+    /// battery level and power on a 30 s grid, oldest first
     pub power_history: std::sync::Arc<Vec<power::HistPoint>>,
     pub top_cpu: Vec<processes::ProcInfo>,
     pub top_mem: Vec<processes::ProcInfo>,
@@ -161,51 +173,15 @@ pub struct MetricsData {
     pub gpu_available: bool,
     /// false on machines without a battery
     pub battery_available: bool,
-    /// remote machine's name; empty for the local machine
-    pub host: String,
-    /// remote machine not reachable right now (its last values stay)
-    pub offline: bool,
     /// CPU package temperature where the source has one
     pub cpu_temp: Option<f32>,
     /// current clock per displayed core, MHz; empty when unknown
     pub cpu_freq: Vec<u32>,
-    /// 1, 5, 15 minute load averages (Unix agents)
-    pub load_avg: Vec<f32>,
-    /// machine fans an agent reads (Linux hwmon, Mac SMC); empty locally
-    pub fans: Vec<Fan>,
-    /// power rails / whole-machine power an agent reads (Jetson INA3221, Mac SMC); empty locally
-    pub power: Vec<Power>,
     /// popup details; empty / None / 0 where unknown
     pub sys: SysDetails,
-    /// a remote machine's system ("Ubuntu 24.04.3 LTS"), kernel, architecture and agent;
-    /// empty for the local machine
-    pub os: OsInfo,
 }
 
-#[derive(Default, Clone)]
-pub struct OsInfo {
-    pub release: String,
-    pub kernel: String,
-    pub arch: String,
-    pub agent: String,
-}
-
-#[derive(Default, Clone)]
-pub struct Power {
-    pub id: String,
-    /// W
-    pub w: f32,
-}
-
-#[derive(Default, Clone)]
-pub struct Fan {
-    pub id: String,
-    pub rpm: Option<u32>,
-    /// PWM duty, 0..1
-    pub duty: Option<f32>,
-}
-
-/// Extra popup rows, all local-only and read while a popup is open (the CPU facts once).
+/// Extra popup rows read while a popup is open (the CPU facts once).
 #[derive(Default, Clone)]
 pub struct SysDetails {
     pub processes: u32,
@@ -290,12 +266,9 @@ pub struct Metrics {
     /// GPU load from D3DKMT statistics where the GPU Engine counters are missing (Windows 7)
     gpu_stats: Option<gpustats::GpuStatsWorker>,
     procs: processes::Processes,
-    disk_letter: String,
     /// Display order: hardware index of each displayed core (P-cores first, then E-cores).
     /// Windows numbers cores in die order, which interleaves P and E clusters on Arrow Lake.
     cpu_order: Vec<usize>,
-    /// read the per-disk counters every tick (sharing needs them), not only for the popup
-    pub want_per_disk: bool,
     /// the local GPU popup is open: read the GPU sensors, processes and vendor libraries
     pub gpu_details: bool,
     /// the local NPU popup is open: list the processes on the accelerators
@@ -346,7 +319,7 @@ impl DerefMut for Metrics {
 }
 
 impl Metrics {
-    pub fn new(disk_letter: &str, top_n: usize, net_disabled: &[String], disks_disabled: &[String]) -> Self {
+    pub fn new(top_n: usize, net_disabled: &[String], disks_disabled: &[String]) -> Self {
         let cpu = cpu::Cpu::new();
         let cores = cpu.cores.len();
         let gpu_dev = gpu::Gpu::new(&[]);
@@ -401,9 +374,7 @@ impl Metrics {
             gpu_disabled: Vec::new(),
             gpu_stats,
             procs: processes::Processes::new(cores, top_n),
-            disk_letter: disk_letter.to_string(),
             cpu_order,
-            want_per_disk: false,
             gpu_details: false,
             npu_details: false,
             details: None,
@@ -446,7 +417,7 @@ impl Metrics {
     }
 
     pub fn set_gpu_disabled(&mut self, disabled: &[String]) {
-        self.gpu_disabled = disabled.to_vec();
+        disabled.clone_into(&mut self.gpu_disabled);
         self.gpu_dev.set_disabled(disabled);
         self.show_gpus();
     }
@@ -462,9 +433,21 @@ impl Metrics {
             }
             h.retain(|l, _| self.gpu_dev.adapters.iter().any(|a| a.luid == *l));
         }
-        if let Some(st) = &self.gpu_stats {
-            st.set_adapters(self.gpu_dev.all_luids());
+        let luids = self.gpu_dev.all_luids();
+        if luids.is_empty() && self.gpu_stats.is_some() {
+            self.gpu_stats = None;
+            self.data.gpu_available = false;
+        } else if let Some(st) = &self.gpu_stats {
+            st.set_adapters(luids);
+        } else if !self.data.gpu_available && !luids.is_empty() {
+            // No PDH engine counters and no usable card at startup.
+            self.gpu_stats = gpustats::GpuStats::new(&luids).map(gpustats::GpuStatsWorker::start);
+            self.data.gpu_available = self.gpu_stats.is_some();
         }
+        self.gpu_procs = None;
+        self.data.top_gpu.clear();
+        self.data.gpu = None;
+        self.proc_at = None;
         let names: Vec<&str> = self.gpu_dev.adapters.iter().map(|a| a.name.as_str()).collect();
         crate::log!("graphics adapters changed: {names:?}, shown: {}", self.gpu_dev.name);
         self.show_gpus();
@@ -478,14 +461,12 @@ impl Metrics {
         d.gpu_primary = self.gpu_dev.primary().cloned();
         d.gpu_perf = self.gpu_dev.primary().map(|a| a.perf).unwrap_or_default();
         if let (None, Some(p)) = (&self.gpu_stats, &self.pdh) {
-            d.gpu_engines = self.gpu_dev.engines(&p.gpu_engines);
+            self.gpu_dev.update_engines(&p.gpu_engines, &mut d.gpu_engines);
         }
         d.vram_total = self.gpu_dev.vram_total;
         d.vram_used = self.gpu_dev.vram_used;
         d.vram_budget = self.gpu_dev.vram_budget;
-        if let Some(h) = d.gpu_primary.as_ref().and_then(|p| self.gpu_histories.get(&p.luid)) {
-            d.gpu_history = h.clone();
-        }
+        d.gpu_history = d.gpu_primary.as_ref().and_then(|p| self.gpu_histories.get(&p.luid)).cloned().unwrap_or_default();
         d.vram_history = d.gpu_primary.as_ref().and_then(|p| self.vram_histories.get(&p.luid)).cloned().unwrap_or_default();
         // the process list follows the chosen adapter
         self.rebuild_gpu_procs();
@@ -518,7 +499,7 @@ impl Metrics {
         self.procs.update();
         // the first sample has no rates yet: the next tick refreshes the lists at once
         self.proc_at = None;
-        self.update_details();
+        self.update_details(None);
     }
 
     /// SYS / USER filter of the process lists; the next tick rebuilds them.
@@ -568,7 +549,7 @@ impl Metrics {
         d.net_ifaces = self.net.ifaces.clone();
     }
 
-    fn update_details(&mut self) {
+    fn update_details(&mut self, gpu_samples: Option<&[(String, f64)]>) {
         if self.details.is_none() && !self.details_failed {
             self.details = pdh::Details::new();
             self.details_failed = self.details.is_none();
@@ -605,7 +586,7 @@ impl Metrics {
                 let filter = (self.procs.show_system, self.procs.show_user);
                 let load = match (self.gpu_stats.as_mut(), self.pdh.as_ref()) {
                     (Some(st), _) => Some(st.by_pid(self.procs.names.keys().cloned().collect())),
-                    (None, Some(p)) => Some(p.gpu_by_pid()),
+                    (None, Some(p)) => Some(p.gpu_by_pid(gpu_samples)),
                     _ => None,
                 };
                 if let Some(mut load) = load {
@@ -622,7 +603,7 @@ impl Metrics {
             if let Some(p) = self.pdh.as_ref() {
                 let filter = (self.procs.show_system, self.procs.show_user);
                 let npus = &d.npus;
-                d.top_npu = processes::top_gpu_in(&p.gpu_by_pid(), &sample.gpu_proc_mem, &self.procs.names, filter, d.top_n, false, |l| npus.iter().any(|a| a.luid == l));
+                d.top_npu = processes::top_gpu_in(&p.gpu_by_pid(gpu_samples), &sample.gpu_proc_mem, &self.procs.names, filter, d.top_n, false, |l| npus.iter().any(|a| a.luid == l));
             }
         }
         self.net.update_details();
@@ -636,7 +617,7 @@ impl Metrics {
                 self.gpu_dev.update();
             }
             self.gpu_dev.update_perf();
-        } else {
+        } else if !self.control_details {
             self.gpu_dev.stop_perf();
         }
         d.gpu_perf = self.gpu_dev.primary().map(|a| a.perf).unwrap_or_default();
@@ -695,8 +676,12 @@ impl Metrics {
             d.gpu = self.gpu_dev.set_loads(&st.loads());
             d.gpu_adapters = self.gpu_dev.adapters.clone();
         }
+        let mut gpu_samples = None;
         if let Some(p) = self.pdh.as_mut() {
-            p.update();
+            gpu_samples = p.update().filter(|_| details && (self.gpu_details || self.npu_details));
+            // Only keep idle engine rows for current cards. Filtered virtual devices can
+            // acquire new LUIDs without a change to the visible DXGI list.
+            p.gpu_engines.retain(|(luid, _), _| self.gpu_dev.contains_luid(*luid));
             self.gpu_dev.set_resident(&p.gpu_dedicated);
             if self.gpu_stats.is_none() {
                 if d.npus.is_empty() {
@@ -707,7 +692,7 @@ impl Metrics {
                     loads.retain(|l, _| !d.npus.iter().any(|a| a.luid == *l));
                     d.gpu = self.gpu_dev.set_loads(&loads);
                 }
-                d.gpu_engines = self.gpu_dev.engines(&p.gpu_engines);
+                self.gpu_dev.update_engines(&p.gpu_engines, &mut d.gpu_engines);
                 d.gpu_adapters = self.gpu_dev.adapters.clone();
             }
             if !d.npus.is_empty() {
@@ -733,7 +718,7 @@ impl Metrics {
                 None => self.gpu_dev.stop_perf(),
             }
             d.gpu_adapters = self.gpu_dev.adapters.clone();
-        } else if !self.gpu_details {
+        } else if !self.gpu_details || !details {
             self.gpu_dev.stop_perf();
         }
         if let Some(p) = self.pdh.as_mut() {
@@ -742,7 +727,7 @@ impl Metrics {
                 raw = sysinfo::current_clocks();
             }
             d.cpu_freq = if raw.len() >= self.cpu_order.len() { self.cpu_order.iter().map(|&i| raw.get(i).cloned().unwrap_or(0)).collect() } else { Vec::new() };
-            if self.want_per_disk || d.disks.iter().any(|disk| !disk.enabled) {
+            if d.disks.iter().any(|disk| !disk.enabled) {
                 // some disks are switched off: sum the per-disk counters instead of _Total
                 let (mut r, mut w) = (0.0, 0.0);
                 for (index, dr, dw) in p.per_disk() {
@@ -788,24 +773,11 @@ impl Metrics {
             }
         }
 
-        let path = wide(&format!("{}\\", self.disk_letter.trim_end_matches('\\')));
-        let mut free = 0u64;
-        let mut total = 0u64;
-        if unsafe { GetDiskFreeSpaceExW(pcwstr(&path), None, Some(&mut total), Some(&mut free)) }.is_ok() {
-            d.disk_free = free;
-            d.disk_total = total;
-        }
-
         d.battery = battery::read();
         if let Some((t, h)) = self.power_mon.as_mut().and_then(|p| p.take()) {
             d.power_tel = Some(t);
             d.power_history = h;
         }
-        if !details || !self.gpu_details {
-            // the sensor thread reads only while the GPU popup is open
-            self.gpu_dev.stop_perf();
-        }
-
         if details {
             let due = self.proc_at.map_or(true, |t| t.elapsed().as_millis() as u64 + 50 >= self.proc_interval_ms as u64);
             self.procs_fresh = due;
@@ -830,16 +802,15 @@ impl Metrics {
                     d.mem_cache = pi.SystemCache as u64 * page;
                 }
             }
-            self.update_details();
+            self.update_details(gpu_samples.as_deref());
         }
     }
 }
 
-/// Append to a bounded history.
 impl MetricsData {
     /// A sample went into the histories: count it and keep the time between samples (smoothed,
     /// so one late tick does not shift every timestamp).
-    pub fn mark_sample(&mut self) {
+    fn mark_sample(&mut self) {
         let now = std::time::Instant::now();
         if let Some(prev) = self.last_sample {
             let ms = now.duration_since(prev).as_secs_f32() * 1000.0;
@@ -857,6 +828,7 @@ impl MetricsData {
     }
 }
 
+/// Append to a bounded history.
 pub fn push<T>(q: &mut VecDeque<T>, v: T) {
     if q.len() >= HISTORY {
         q.pop_front();
@@ -866,12 +838,12 @@ pub fn push<T>(q: &mut VecDeque<T>, v: T) {
 
 #[cfg(test)]
 mod gpu_list_tests {
-    /// `cargo test watch_adapters -- --ignored --nocapture`: plug a card in or out, or disable
+    /// `cargo test --release watch_adapters -- --ignored --nocapture`: plug a card in or out, or disable
     /// and enable it in Device Manager, within a minute (PROBE_SECS). Prints every change.
     #[test]
     #[ignore]
     fn watch_adapters() {
-        let mut m = super::Metrics::new("C:", 5, &[], &[]);
+        let mut m = super::Metrics::new(5, &[], &[]);
         m.gpu_details = true;
         let secs: u32 = std::env::var("PROBE_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
         let mut last = String::new();

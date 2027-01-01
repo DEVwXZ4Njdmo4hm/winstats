@@ -94,7 +94,7 @@ const TYPE_INDIRECT_DISPLAY: u32 = 1 << 6;
 /// says of them (`kind`, the D3DKMT_ADAPTERTYPE bits) or else by name. A machine with nothing
 /// else, such as a virtual one, keeps them all.
 pub fn without_virtual(adapters: &[AdapterInfo], kind: &dyn Fn(u64) -> Option<u32>) -> Vec<usize> {
-    let real = |a: &AdapterInfo| !is_virtual(a) && kind(a.luid).map_or(true, |t| t & (TYPE_SOFTWARE | TYPE_INDIRECT_DISPLAY) == 0);
+    let real = |a: &AdapterInfo| !is_virtual(a) && kind(a.luid).is_none_or(|t| t & (TYPE_SOFTWARE | TYPE_INDIRECT_DISPLAY) == 0);
     let out: Vec<usize> = (0..adapters.len()).filter(|&i| real(&adapters[i])).collect();
     if out.is_empty() {
         return (0..adapters.len()).collect();
@@ -121,7 +121,8 @@ pub fn successors(old: &[AdapterInfo], new: &[AdapterInfo]) -> Vec<(u64, u64)> {
 pub fn power_states() -> Vec<(u32, u32, u8)> {
     use windows::core::GUID;
     use windows::Win32::Devices::DeviceAndDriverInstallation::{SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDevicePropertyW, DIGCF_PRESENT, SP_DEVINFO_DATA};
-    use windows::Win32::Devices::Properties::{DEVPROPKEY, DEVPROPTYPE};
+    use windows::Win32::Devices::Properties::DEVPROPTYPE;
+    use windows::Win32::Foundation::DEVPROPKEY;
     const DISPLAY: GUID = GUID::from_u128(0x4d36e968_e325_11ce_bfc1_08002be10318);
     // DEVPKEY_Device_HardwareIds and DEVPKEY_Device_PowerData (CM_POWER_DATA)
     const HWIDS: DEVPROPKEY = DEVPROPKEY { fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 3 };
@@ -161,27 +162,18 @@ pub fn power_states() -> Vec<(u32, u32, u8)> {
     out
 }
 
-/// PCI vendor of the processor's own graphics, from CPUID: Intel 0x8086, AMD 0x1002. None on
-/// other processors (ARM, or an unknown maker).
+/// PCI vendor of the processor's own graphics, if known.
 pub fn cpu_graphics_vendor() -> Option<u32> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        // CPUID leaf 0: the vendor string in EBX, EDX, ECX
-        #[allow(unused_unsafe)]
-        let r = unsafe { std::arch::x86_64::__cpuid(0) };
-        let mut v = Vec::with_capacity(12);
-        for reg in [r.ebx, r.edx, r.ecx] {
-            v.extend_from_slice(&reg.to_le_bytes());
-        }
-        match &v[..] {
-            b"GenuineIntel" => Some(0x8086),
-            b"AuthenticAMD" => Some(0x1002),
-            _ => None,
-        }
+    // CPUID leaf 0: the vendor string in EBX, EDX, ECX
+    let r = std::arch::x86_64::__cpuid(0);
+    let mut v = Vec::with_capacity(12);
+    for reg in [r.ebx, r.edx, r.ecx] {
+        v.extend_from_slice(&reg.to_le_bytes());
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        None
+    match &v[..] {
+        b"GenuineIntel" => Some(0x8086),
+        b"AuthenticAMD" => Some(0x1002),
+        _ => None,
     }
 }
 
@@ -222,8 +214,7 @@ impl Engine {
     const ALL: [Engine; 7] = [Engine::Graphics, Engine::Compute, Engine::Copy, Engine::Decode, Engine::Encode, Engine::Codec, Engine::Other];
 
     pub fn from_counter(engtype: &str) -> Engine {
-        let s = engtype.to_ascii_lowercase();
-        let has = |w: &str| s.contains(w);
+        let has = |w: &str| engtype.as_bytes().windows(w.len()).any(|part| part.eq_ignore_ascii_case(w.as_bytes()));
         if has("3d") {
             Engine::Graphics
         } else if has("compute") || has("cuda") {
@@ -239,23 +230,6 @@ impl Engine {
         } else {
             Engine::Other
         }
-    }
-
-    /// Its name between machines (`EngineSample::id`).
-    pub fn id(self) -> &'static str {
-        match self {
-            Engine::Graphics => "3d",
-            Engine::Compute => "compute",
-            Engine::Copy => "copy",
-            Engine::Decode => "decode",
-            Engine::Encode => "encode",
-            Engine::Codec => "codec",
-            Engine::Other => "other",
-        }
-    }
-
-    pub fn from_id(id: &str) -> Option<Engine> {
-        Engine::ALL.into_iter().find(|e| e.id() == id)
     }
 }
 
@@ -282,10 +256,13 @@ struct List {
     alias: Vec<(u64, u64)>,
 }
 
+#[derive(Default)]
 pub struct Gpu {
     /// the DXGI list the adapters came from: it knows when it is out of date
     factory: Option<IDXGIFactory1>,
     scanned: Option<std::time::Instant>,
+    /// Retry an empty DXGI list during a driver restart, even if the new factory is current.
+    empty_since: Option<std::time::Instant>,
     /// DXGI handle of each entry in `adapters`, for the VRAM usage of the primary one
     handles: Vec<Option<IDXGIAdapter3>>,
     /// (LUID of a listed adapter, LUID of its repeat): the counters of both count for it
@@ -310,7 +287,7 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new(disabled: &[String]) -> Self {
-        let mut g = Self { factory: None, scanned: None, handles: Vec::new(), alias: Vec::new(), primary: None, worker: None, amd: None, hw_loads: Vec::new(), resident: Default::default(), name: String::new(), vram_total: 0, vram_used: 0, vram_budget: 0, adapters: Vec::new() };
+        let mut g = Self::default();
         if let Some(l) = g.scan() {
             (g.adapters, g.handles, g.alias) = (l.adapters, l.handles, l.alias);
         }
@@ -323,33 +300,44 @@ impl Gpu {
     /// itself says when its list is out of date, and only then is it read again. None: nothing
     /// changed; otherwise the (old LUID, new LUID) of the cards that came back.
     pub fn rescan(&mut self, disabled: &[String]) -> Option<Vec<(u64, u64)>> {
-        if self.factory.as_ref().map_or(false, |f| unsafe { f.IsCurrent() }.as_bool()) {
+        if self.empty_since.is_none() && self.factory.as_ref().is_some_and(|f| unsafe { f.IsCurrent() }.as_bool()) {
             return None;
         }
         // display changes come in bursts
-        if self.scanned.map_or(false, |t| t.elapsed().as_secs() < 2) {
+        if self.scanned.is_some_and(|t| t.elapsed().as_secs() < 2) {
             return None;
         }
         let list = self.scan()?;
-        // a driver on its way back leaves the list empty for a moment
-        if list.adapters.is_empty() {
+        self.apply_list(list, disabled)
+    }
+
+    fn apply_list(&mut self, list: List, disabled: &[String]) -> Option<Vec<(u64, u64)>> {
+        // Keep history across a brief driver reset, but retire a genuinely unplugged last GPU.
+        if list.adapters.is_empty() && !self.adapters.is_empty()
+            && self.empty_since.get_or_insert_with(std::time::Instant::now).elapsed().as_secs() < 4
+        {
             return None;
         }
-        let luids = |a: &[AdapterInfo], x: &[(u64, u64)]| {
-            let mut v: Vec<u64> = a.iter().map(|a| a.luid).chain(x.iter().map(|x| x.1)).collect();
-            v.sort_unstable();
-            v
-        };
-        if luids(&list.adapters, &list.alias) == luids(&self.adapters, &self.alias) {
+        self.empty_since = None;
+        // DXGI may reorder the cards without changing them. Check aliases separately:
+        // the representative LUID can change even when the complete set stays the same.
+        if list.adapters.len() == self.adapters.len()
+            && list.adapters.iter().all(|a| self.adapters.iter().any(|b| a.luid == b.luid))
+            && list.alias.len() == self.alias.len()
+            && list.alias.iter().all(|a| self.alias.contains(a))
+        {
             return None;
         }
         let moved = successors(&self.adapters, &list.adapters);
         (self.adapters, self.handles, self.alias) = (list.adapters, list.handles, list.alias);
         // the driver libraries listed the cards when they were opened: open them again
         self.amd = None;
-        let all = self.all_luids();
-        if let Some(w) = &self.worker {
-            w.st.0.lock().unwrap().luids = Some(all);
+        self.hw_loads.clear();
+        self.resident.clear();
+        if self.adapters.is_empty() {
+            self.worker = None;
+        } else if let Some(w) = &self.worker {
+            w.reset_adapters(self.all_luids());
         }
         self.pick(disabled);
         Some(moved)
@@ -363,9 +351,14 @@ impl Gpu {
         unsafe {
             let factory = CreateDXGIFactory1::<IDXGIFactory1>().ok()?;
             let mut i = 0;
-            while let Ok(a) = factory.EnumAdapters1(i) {
+            loop {
+                let a = match factory.EnumAdapters1(i) {
+                    Ok(a) => a,
+                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(_) => return None, // incomplete scan, keep the current list and retry
+                };
                 i += 1;
-                let Ok(desc) = a.GetDesc1() else { continue };
+                let desc = a.GetDesc1().ok()?;
                 if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
                     continue;
                 }
@@ -428,6 +421,10 @@ impl Gpu {
         self.adapters.iter().map(|a| a.luid).chain(self.alias.iter().map(|x| x.1)).collect()
     }
 
+    pub fn contains_luid(&self, luid: u64) -> bool {
+        self.adapters.iter().any(|a| a.luid == luid) || self.alias.iter().any(|&(_, alias)| alias == luid)
+    }
+
     /// The LUIDs whose counters belong to the adapter with this LUID.
     fn luids_of(&self, luid: u64) -> impl Iterator<Item = u64> + '_ {
         std::iter::once(luid).chain(self.alias.iter().filter(move |x| x.0 == luid).map(|x| x.1))
@@ -468,7 +465,7 @@ impl Gpu {
     }
 
     /// Take the per-adapter loads of the GPU Engine counters (by LUID); returns the load shown:
-    /// the busiest enabled adapter, or the busiest of all when no LUID matched an adapter.
+    /// the busiest enabled adapter. Only fall back to unfiltered counters if DXGI is unavailable.
     pub fn set_loads(&mut self, loads: &std::collections::HashMap<u64, f32>) -> Option<f32> {
         // compute that bypasses the Windows scheduler (ROCm/HIP) shows only in the driver
         let mut merged;
@@ -495,21 +492,28 @@ impl Gpu {
                 best = Some(best.map_or(v, |b| b.max(v)));
             }
         }
-        best.or_else(|| loads.values().cloned().reduce(f32::max))
+        if self.adapters.is_empty() && self.factory.is_none() {
+            loads.values().copied().reduce(f32::max)
+        } else {
+            best.or_else(|| self.primary.map(|_| 0.0))
+        }
     }
 
     /// Load of each kind of engine the shown adapter has, in a fixed order.
-    pub fn engines(&self, all: &std::collections::HashMap<(u64, Engine), f32>) -> Vec<(Engine, f32)> {
-        let Some(p) = self.primary() else { return Vec::new() };
-        Engine::ALL
-            .into_iter()
-            .filter_map(|e| Some((e, self.luids_of(p.luid).filter_map(|l| all.get(&(l, e)).copied()).reduce(f32::max)?)))
-            .collect()
+    pub fn update_engines(&self, all: &std::collections::HashMap<(u64, Engine), f32>, rows: &mut Vec<(Engine, f32)>) {
+        rows.clear();
+        let Some(p) = self.primary() else { return };
+        for kind in Engine::ALL {
+            let load = self.luids_of(p.luid).filter_map(|l| all.get(&(l, kind)).copied()).reduce(f32::max);
+            if let Some(value) = load {
+                rows.push((kind, value));
+            }
+        }
     }
 
     /// Dedicated memory in use per LUID from the per-tick counters.
     pub fn set_resident(&mut self, mem: &std::collections::HashMap<u64, u64>) {
-        self.resident = mem.clone();
+        self.resident.clone_from(mem);
     }
 
     /// (LUID, load 0..1) of the adapters whose driver reports engine activity (AMD Overdrive 8).
@@ -572,16 +576,18 @@ impl Gpu {
     /// Sensors of adapter `i`, as `update_perf`.
     pub fn update_perf_for(&mut self, i: usize) {
         let Some(a) = self.adapters.get(i) else { return };
-        let target = Target { luid: a.luid, vendor_id: a.vendor_id, name: a.name.clone() };
-        let luids = self.all_luids();
-        let worker = self.worker.get_or_insert_with(|| SensorWorker::start(luids));
+        let worker = match &self.worker {
+            Some(worker) => worker,
+            None => self.worker.insert(SensorWorker::start(self.all_luids())),
+        };
         let (m, cv) = &*worker.st;
         let mut st = m.lock().unwrap();
-        if st.want.as_ref() != Some(&target) {
-            st.want = Some(target.clone());
-            cv.notify_all();
+        // LUIDs identify adapters for this GPU inventory's lifetime.
+        if st.want.as_ref().is_none_or(|target| target.luid != a.luid) {
+            st.want = Some(Target { luid: a.luid, vendor_id: a.vendor_id, name: a.name.as_str().into() });
+            cv.notify_one();
         }
-        let fresh = st.result.filter(|r| r.0 == target.luid).map(|r| r.1);
+        let fresh = st.result.filter(|r| r.0 == a.luid).map(|r| r.1);
         drop(st);
         // until a reading arrives, and for the values it lacks, the last known ones stay
         if let Some(perf) = fresh {
@@ -610,17 +616,18 @@ impl Gpu {
 struct Target {
     luid: u64,
     vendor_id: u32,
-    name: String,
+    name: std::sync::Arc<str>,
 }
 
 #[derive(Default)]
 struct SensorState {
+    stop: bool,
+    /// Most recent adapter list awaiting a driver refresh on the sensor thread.
+    luids: Option<Vec<u64>>,
     /// what to read; None: sleep
     want: Option<Target>,
     /// LUID and the last reading
     result: Option<(u64, super::gpuperf::Perf)>,
-    /// the adapters changed: open everything again for these
-    luids: Option<Vec<u64>>,
 }
 
 struct SensorWorker {
@@ -628,6 +635,15 @@ struct SensorWorker {
 }
 
 impl SensorWorker {
+    fn reset_adapters(&self, luids: Vec<u64>) {
+        let (m, cv) = &*self.st;
+        let mut s = m.lock().unwrap();
+        s.luids = Some(luids);
+        s.want = None;
+        s.result = None;
+        cv.notify_one();
+    }
+
     fn start(luids: Vec<u64>) -> Self {
         let st = std::sync::Arc::new((std::sync::Mutex::new(SensorState::default()), std::sync::Condvar::new()));
         let shared = st.clone();
@@ -636,57 +652,147 @@ impl SensorWorker {
     }
 }
 
+impl Drop for SensorWorker {
+    fn drop(&mut self) {
+        // Let the sensor thread release its own driver resources after any pending read.
+        let (m, cv) = &*self.st;
+        if let Ok(mut state) = m.lock() {
+            state.stop = true;
+            cv.notify_one();
+        }
+    }
+}
+
 /// D3DKMT for every vendor, then the vendor library on top; one reading a second while wanted.
 /// The libraries are loaded here on first use and stay on this thread.
 fn sensor_loop(st: std::sync::Arc<(std::sync::Mutex<SensorState>, std::sync::Condvar)>, luids: Vec<u64>) {
     // WINSTATS_WIN7_GPU: no D3DKMT perf data, as on Windows 7 (testing)
     let open = |luids: &[u64]| if std::env::var_os("WINSTATS_WIN7_GPU").is_some() { None } else { super::gpuperf::GpuPerf::new(luids) };
-    let mut sensors = open(&luids);
-    let mut nvidia: Option<Option<super::nvidia::Nvidia>> = None;
+    let mut pending = Some(luids);
+    let mut sensors = None;
+    let mut nvidia = None;
     let mut intel: Option<Option<super::intel::Intel>> = None;
     let mut amd: Option<Option<super::amd::Amd>> = None;
     let (m, cv) = &*st;
     loop {
         let (target, changed) = {
             let mut s = m.lock().unwrap();
-            while s.want.is_none() {
+            while s.want.is_none() && s.luids.is_none() && !s.stop {
                 s = cv.wait(s).unwrap();
             }
-            (s.want.clone().unwrap(), s.luids.take())
+            if s.stop {
+                return;
+            }
+            (s.want.clone(), s.luids.take())
         };
         if let Some(luids) = changed {
-            // closed first: a library lists the cards when it is opened
+            // These libraries enumerate devices on open. Release them before reopening,
+            // on the owning thread and without holding the UI's lock.
             (nvidia, intel, amd) = (None, None, None);
+            sensors = None;
+            pending = Some(luids);
+        }
+        let Some(target) = target else { continue };
+        if let Some(luids) = pending.take() {
             sensors = open(&luids);
         }
         let luid = target.luid;
         let mut perf = sensors.as_mut().map(|t| t.read(luid)).unwrap_or_default();
         let bus = sensors.as_ref().and_then(|t| t.bus(luid));
-        if target.vendor_id == 0x10DE {
-            if let Some(nv) = nvidia.get_or_insert_with(|| Some(super::nvidia::Nvidia::new())) {
-                nv.fill(bus, &target.name, &mut perf);
+        match target.vendor_id {
+            0x10DE => nvidia.get_or_insert_with(super::nvidia::Nvidia::new).fill(bus, &target.name, &mut perf),
+            0x1002 => {
+                if let Some(a) = amd.get_or_insert_with(super::amd::Amd::new).as_ref() {
+                    a.fill(bus, &mut perf);
+                }
             }
-        }
-        if target.vendor_id == 0x1002 {
-            if let Some(a) = amd.get_or_insert_with(super::amd::Amd::new).as_ref() {
-                a.fill(bus, &mut perf);
+            0x8086 => {
+                if let Some(i) = intel.get_or_insert_with(super::intel::Intel::new).as_mut() {
+                    i.fill(luid, &mut perf);
+                }
             }
+            _ => {}
         }
-        if target.vendor_id == 0x8086 {
-            if let Some(i) = intel.get_or_insert_with(super::intel::Intel::new).as_mut() {
-                i.fill(luid, &mut perf);
-            }
+        let mut s = m.lock().unwrap();
+        if s.stop {
+            return;
         }
-        let s = m.lock().unwrap();
-        let mut s = s;
+        if s.luids.is_some() {
+            continue; // the device list changed while a driver call was in flight
+        }
         s.result = Some((luid, perf));
         // next reading in a second, or at once when the adapter changes
-        let _ = cv.wait_timeout_while(s, std::time::Duration::from_secs(1), |s| s.want.as_ref() == Some(&target)).unwrap();
+        let _ = cv.wait_timeout_while(s, std::time::Duration::from_secs(1), |s| !s.stop && s.luids.is_none() && s.want.as_ref() == Some(&target)).unwrap();
     }
 }
 
 #[cfg(test)]
 mod power_state_tests {
+    #[test]
+    fn inactive_sensor_exits_on_drop() {
+        let worker = super::SensorWorker::start(Vec::new());
+        let state = std::sync::Arc::downgrade(&worker.st);
+        drop(worker);
+        super::super::assert_worker_released(&state);
+    }
+
+    /// Run alone with --ignored --nocapture. Exercises real driver and icon handles
+    /// without changing display settings or disconnecting hardware.
+    #[test]
+    #[ignore]
+    fn gpu_resource_probe() {
+        use std::time::{Duration, Instant};
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetGuiResources, GetProcessHandleCount, GR_GDIOBJECTS, GR_USEROBJECTS,
+        };
+        let counts = || unsafe {
+            let process = GetCurrentProcess();
+            let mut handles = 0;
+            let mut info = PROCESS_MEMORY_COUNTERS_EX::default();
+            GetProcessHandleCount(process, &mut handles).unwrap();
+            GetProcessMemoryInfo(process, (&raw mut info).cast(), size_of_val(&info) as u32).unwrap();
+            (handles, GetGuiResources(process, GR_GDIOBJECTS), GetGuiResources(process, GR_USEROBJECTS), info.PrivateUsage / 1024)
+        };
+        let mut gpu = super::Gpu::new(&[]);
+        let mut pdh = super::super::pdh::Pdh::new();
+        let mut rows = Vec::new();
+        for batch in 0..=4 {
+            for _ in 0..4 {
+                let list = gpu.scan().expect("DXGI adapter enumeration");
+                gpu.apply_list(list, &[]);
+                if gpu.primary.is_some() {
+                    if let Some(worker) = &gpu.worker {
+                        worker.reset_adapters(gpu.all_luids());
+                    }
+                    gpu.update_perf();
+                    let worker = gpu.worker.as_ref().unwrap();
+                    let start = Instant::now();
+                    while worker.st.0.lock().unwrap().result.is_none() {
+                        assert!(start.elapsed() < Duration::from_secs(10), "sensor refresh stalled");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    gpu.stop_perf();
+                }
+                for i in 0..64 {
+                    let size = [32, 64, 96, 128][i % 4];
+                    assert!(crate::procicon::own_icon(size).is_some());
+                    if i % 8 == 0 && let Some(p) = &mut pdh {
+                        let samples = p.update();
+                        let _ = p.gpu_by_pid(samples.as_deref());
+                        gpu.update_engines(&p.gpu_engines, &mut rows);
+                    }
+                }
+            }
+            println!("batch {batch} (handles, GDI, USER, private KiB): {:?}", counts());
+        }
+        if let Some(w) = gpu.worker.take() {
+            let state = std::sync::Arc::downgrade(&w.st);
+            drop(w);
+            super::super::assert_worker_released(&state);
+        }
+    }
+
     fn ad(name: &str, vendor_id: u32, device_id: u32, dedicated: u64, luid: u64) -> super::AdapterInfo {
         super::AdapterInfo { name: name.into(), vendor_id, device_id, dedicated, driver: String::new(), luid, enabled: true, load: None, perf: Default::default(), dedicated_used: None, shared_used: None, d_state: None }
     }
@@ -697,10 +803,6 @@ mod power_state_tests {
         for (name, kind) in [("3D", Graphics), ("High Priority 3D", Graphics), ("Compute_0", Compute), ("High Priority Compute", Compute), ("Cuda", Compute), ("Copy", Copy), ("VideoDecode", Decode), ("VideoEncode", Encode), ("Video Codec 0", Codec), ("VideoProcessing", Other), ("Security", Other), ("", Other)] {
             assert_eq!(Engine::from_counter(name), kind, "{name}");
         }
-        for e in Engine::ALL {
-            assert_eq!(Engine::from_id(e.id()), Some(e));
-        }
-        assert_eq!(Engine::from_id("later"), None);
     }
 
     #[test]
@@ -737,11 +839,47 @@ mod power_state_tests {
         // its driver was updated
         assert_eq!(super::successors(&[igpu.clone(), card(2)], &[igpu.clone(), card(7)]), vec![(2, 7)]);
         // plugged in, taken out
-        assert!(super::successors(&[igpu.clone()], &[igpu.clone(), card(2)]).is_empty());
-        assert!(super::successors(&[igpu.clone(), card(2)], &[igpu.clone()]).is_empty());
+        assert!(super::successors(std::slice::from_ref(&igpu), &[igpu.clone(), card(2)]).is_empty());
+        assert!(super::successors(&[igpu.clone(), card(2)], std::slice::from_ref(&igpu)).is_empty());
         // two alike: one each; a second one plugged in is not the first
         assert_eq!(super::successors(&[card(2), card(3)], &[card(5), card(6)]), vec![(2, 5), (3, 6)]);
         assert!(super::successors(&[card(2)], &[card(2), card(3)]).is_empty());
+    }
+
+    #[test]
+    fn hotplug_updates_the_primary_and_its_engines_without_losing_preferences() {
+        use super::{AdapterInfo, Engine, Gpu, List};
+        let integrated = || ad("Internal", 0x8086, 1, 128 << 20, 1);
+        let external = |id| ad("External", 0x10de, 2, 8 << 30, id);
+        let list = |adapters: Vec<AdapterInfo>| List { handles: vec![None; adapters.len()], adapters, alias: Vec::new() };
+        let mut gpu = Gpu::default();
+        let disabled = ["External".to_owned()];
+        gpu.apply_list(list(vec![integrated()]), &disabled);
+        gpu.apply_list(list(vec![integrated(), external(2)]), &disabled);
+        assert_eq!(gpu.primary().unwrap().luid, 1);
+        gpu.pick(&[]);
+        assert_eq!(gpu.primary().unwrap().luid, 2);
+        // A temporary empty list during a driver restart must not discard the old LUID.
+        assert_eq!(gpu.apply_list(list(vec![]), &[]), None);
+        assert_eq!(gpu.apply_list(list(vec![integrated(), external(7)]), &[]), Some(vec![(2, 7)]));
+        let loads = [((7, Engine::Compute), 0.9), ((1, Engine::Graphics), 0.1)].into();
+        let mut rows = Vec::new();
+        gpu.update_engines(&loads, &mut rows);
+        assert_eq!(rows, [(Engine::Compute, 0.9)]);
+        gpu.apply_list(list(vec![integrated()]), &[]);
+        gpu.update_engines(&loads, &mut rows);
+        assert_eq!(rows, [(Engine::Graphics, 0.1)]);
+        gpu.apply_list(list(vec![integrated(), external(8)]), &disabled);
+        assert_eq!(gpu.primary().unwrap().luid, 1);
+        // Neither the disabled external card nor an unlisted virtual display counts.
+        assert_eq!(gpu.set_loads(&[(8, 0.8), (99, 0.9)].into()), Some(0.0));
+        assert!(gpu.contains_luid(8) && !gpu.contains_luid(99));
+        assert_eq!(gpu.apply_list(list(vec![]), &disabled), None);
+        gpu.empty_since = Some(std::time::Instant::now() - std::time::Duration::from_secs(5));
+        assert_eq!(gpu.apply_list(list(vec![]), &disabled), Some(vec![]));
+        assert!(gpu.primary().is_none() && gpu.all_luids().is_empty());
+        gpu.update_engines(&loads, &mut rows);
+        assert!(rows.is_empty());
     }
 
     #[test]
@@ -774,12 +912,7 @@ mod power_state_tests {
     #[test]
     fn this_processor_is_known() {
         let v = super::cpu_graphics_vendor();
-        // x86 machines are Intel or AMD; on ARM (Snapdragon) there is no CPUID to ask
-        if cfg!(target_arch = "x86_64") {
-            assert!(v == Some(0x8086) || v == Some(0x1002), "{v:x?}");
-        } else {
-            assert_eq!(v, None);
-        }
+        assert!(v == Some(0x8086) || v == Some(0x1002), "{v:x?}");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
+use windows::Win32::Foundation::{NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, STATUS_SUCCESS};
 
 #[repr(C)]
 struct UnicodeString {
@@ -92,6 +93,25 @@ pub struct Processes {
     my_sid: Vec<u8>,
 }
 
+#[derive(Debug, PartialEq)]
+enum Snapshot {
+    Ready(usize),
+    Grow(usize),
+    Failed,
+}
+
+/// Only a larger process snapshot justifies growing the buffer kept across refreshes.
+fn snapshot_result(status: NTSTATUS, returned: u32, current: usize) -> Snapshot {
+    let len = returned as usize;
+    match status {
+        STATUS_SUCCESS if (size_of::<SystemProcessInformation>()..=current).contains(&len) => Snapshot::Ready(len),
+        // Leave room for processes and threads created before the next query.
+        STATUS_INFO_LENGTH_MISMATCH if len > current => returned.checked_add(64 * 1024)
+            .map_or(Snapshot::Failed, |size| Snapshot::Grow(size as usize)),
+        _ => Snapshot::Failed,
+    }
+}
+
 impl Processes {
     pub fn new(cores: usize, top_n: usize) -> Self {
         Self {
@@ -117,36 +137,37 @@ impl Processes {
         self.prev_at = None;
     }
 
-    fn query(&mut self) -> bool {
+    fn query(&mut self) -> Option<usize> {
         for _ in 0..4 {
             let mut ret = 0u32;
             let status = unsafe {
-                NtQuerySystemInformation(SystemProcessInformation, self.buf.as_mut_ptr() as *mut _, self.buf.len() as u32, &mut ret)
+                NtQuerySystemInformation(SystemProcessInformation, self.buf.as_mut_ptr().cast(), self.buf.len() as u32, &mut ret)
             };
-            if status.is_ok() {
-                return true;
+            match snapshot_result(status, ret, self.buf.len()) {
+                Snapshot::Ready(len) => return Some(len),
+                Snapshot::Failed => return None,
+                Snapshot::Grow(size) => {
+                    self.buf.try_reserve_exact(size - self.buf.len()).ok()?;
+                    self.buf.resize(size, 0);
+                }
             }
-            // STATUS_INFO_LENGTH_MISMATCH: grow and retry
-            let want = (ret as usize).max(self.buf.len() * 2);
-            self.buf.resize(want + 64 * 1024, 0);
         }
-        false
+        None
     }
 
     pub fn update(&mut self) {
-        if !self.query() {
-            return;
-        }
+        let Some(snapshot_len) = self.query() else { return };
         let now = Instant::now();
         let dt = self.prev_at.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(0.0);
         let mut cur: HashMap<(u32, i64), (i64, i64)> = HashMap::new();
         let mut all: Vec<ProcInfo> = Vec::new();
         let mut off = 0usize;
         loop {
-            if off + std::mem::size_of::<SystemProcessInformation>() > self.buf.len() {
+            if off + size_of::<SystemProcessInformation>() > snapshot_len {
                 break;
             }
-            let p = unsafe { &*(self.buf.as_ptr().add(off) as *const SystemProcessInformation) };
+            // The snapshot buffer is byte-aligned. Read the bounded header by value.
+            let p = unsafe { self.buf.as_ptr().add(off).cast::<SystemProcessInformation>().read_unaligned() };
             let pid = p.unique_process_id as u32;
             let name = if p.image_name.buffer.is_null() || p.image_name.length == 0 {
                 if pid == 0 { "System Idle".to_string() } else { "System".to_string() }
@@ -193,16 +214,19 @@ impl Processes {
         // merge same-name processes (browser tabs etc.) into one row per app
         let mut merged: HashMap<String, ProcInfo> = HashMap::new();
         for p in all {
-            let e = merged.entry(p.name.clone()).or_insert(ProcInfo { pid: p.pid, name: p.name.clone(), cpu: 0.0, mem: 0, io: 0.0, gpu: 0.0, vram: 0, system: p.system });
-            e.cpu += p.cpu;
-            e.mem += p.mem;
-            e.io += p.io;
+            if let Some(e) = merged.get_mut(&p.name) {
+                e.cpu += p.cpu;
+                e.mem += p.mem;
+                e.io += p.io;
+            } else {
+                merged.insert(p.name.clone(), p);
+            }
         }
         let n = self.top_n;
         let mut v: Vec<ProcInfo> = merged.into_values().collect();
         v.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
         self.top_cpu = v.iter().take(n).cloned().collect();
-        v.sort_by(|a, b| b.mem.cmp(&a.mem));
+        v.sort_by_key(|p| std::cmp::Reverse(p.mem));
         self.top_mem = v.iter().take(n).cloned().collect();
         v.sort_by(|a, b| b.io.partial_cmp(&a.io).unwrap_or(std::cmp::Ordering::Equal));
         self.top_io = v.iter().filter(|p| p.io > 0.0).take(n).cloned().collect();
@@ -213,7 +237,7 @@ impl Processes {
 /// and GPU memory on it, merged by image name like the other lists, busiest first (or the most
 /// video memory first, `by_vram`); processes without GPU work or memory there are left out.
 pub fn top_gpu(load: &HashMap<(u32, u64), f32>, mem: &HashMap<(u32, u64), (u64, u64)>, names: &HashMap<u32, (String, bool)>, filter: (bool, bool), n: usize, by_vram: bool, luid: Option<u64>) -> Vec<ProcInfo> {
-    top_gpu_in(load, mem, names, filter, n, by_vram, |l| luid.map_or(true, |want| want == l))
+    top_gpu_in(load, mem, names, filter, n, by_vram, |l| luid.is_none_or(|want| want == l))
 }
 
 /// `top_gpu` over the adapters `mine` picks (the NPUs).
@@ -289,7 +313,7 @@ fn loads_module(pid: u32, prefix: &str) -> bool {
         let mut buf = [0u16; 260];
         let found = ok
             && mods[..n].iter().any(|&m| {
-                let len = GetModuleBaseNameW(h, m, &mut buf) as usize;
+                let len = GetModuleBaseNameW(h, Some(m), &mut buf) as usize;
                 String::from_utf16_lossy(&buf[..len.min(buf.len())]).to_ascii_lowercase().starts_with(prefix)
             });
         let _ = CloseHandle(h);
@@ -338,26 +362,36 @@ fn current_sid() -> Option<Vec<u8>> {
 }
 
 /// SID bytes of the account a process runs as.
+/// The caller lends a valid process handle for the duration of this call.
 unsafe fn token_sid(process: windows::Win32::Foundation::HANDLE) -> Option<Vec<u8>> {
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows::Win32::Security::{GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows::core::Owned;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::{GetLengthSid, GetTokenInformation, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows::Win32::System::Threading::OpenProcessToken;
-    let mut token = HANDLE::default();
-    OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
-    let mut buf = vec![0u8; 256];
+
+    // TOKEN_USER is pointer-aligned. Windows stores the SID in the same output buffer.
+    #[repr(C)]
+    struct TokenBuffer {
+        user: TOKEN_USER,
+        sid: [u8; SECURITY_MAX_SID_SIZE as usize],
+    }
+    let mut buf = TokenBuffer { user: TOKEN_USER::default(), sid: [0; SECURITY_MAX_SID_SIZE as usize] };
     let mut len = 0u32;
-    let ok = GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr() as *mut _), buf.len() as u32, &mut len).is_ok();
-    let _ = CloseHandle(token);
-    if !ok {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        // Only the newly opened token belongs to us. Close it even on a failed query.
+        let token = Owned::new(token);
+        GetTokenInformation(*token, TokenUser, Some((&raw mut buf).cast()), size_of::<TokenBuffer>() as u32, &mut len).ok()?;
+    }
+    let sid = buf.user.User.Sid;
+    if sid.is_invalid() {
         return None;
     }
-    let user = &*(buf.as_ptr() as *const TOKEN_USER);
-    let sid = user.User.Sid;
-    if sid.0.is_null() {
-        return None;
-    }
-    let n = GetLengthSid(sid) as usize;
-    Some(std::slice::from_raw_parts(sid.0 as *const u8, n).to_vec())
+    // A successful TokenUser query yields a valid SID until the buffer goes out of scope.
+    let offset = sid.0.addr().checked_sub(buf.sid.as_ptr().addr())?;
+    let n = unsafe { GetLengthSid(sid) } as usize;
+    Some(buf.sid.get(offset..)?.get(..n)?.to_vec())
 }
 
 /// System process: session 0 (services, the kernel), or another account than ours (DWM, SYSTEM,
@@ -372,7 +406,7 @@ fn is_system(pid: u32, session: u32, mine: &[u8]) -> bool {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return true };
         let sid = token_sid(h);
         let _ = CloseHandle(h);
-        sid.map_or(true, |s| s != mine)
+        sid.is_none_or(|s| s != mine)
     }
 }
 
@@ -392,6 +426,29 @@ pub fn kill(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_errors_cannot_trigger_repeated_buffer_doubling() {
+        use windows::Win32::Foundation::{STATUS_ACCESS_DENIED, STATUS_PENDING};
+        assert_eq!(snapshot_result(STATUS_ACCESS_DENIED, 4096, 1024), Snapshot::Failed);
+        assert_eq!(snapshot_result(STATUS_PENDING, 512, 1024), Snapshot::Failed);
+        assert_eq!(snapshot_result(STATUS_INFO_LENGTH_MISMATCH, 0, 1024), Snapshot::Failed);
+        assert_eq!(snapshot_result(STATUS_INFO_LENGTH_MISMATCH, u32::MAX, 1024), Snapshot::Failed);
+        assert_eq!(snapshot_result(STATUS_INFO_LENGTH_MISMATCH, 4096, 1024), Snapshot::Grow(4096 + 64 * 1024));
+        assert_eq!(snapshot_result(STATUS_SUCCESS, 0, 1024), Snapshot::Failed);
+        assert_eq!(snapshot_result(STATUS_SUCCESS, 2048, 1024), Snapshot::Failed);
+        assert_eq!(snapshot_result(STATUS_SUCCESS, 512, 1024), Snapshot::Ready(512));
+    }
+
+    #[test]
+    fn own_process_matches_the_current_account() {
+        let sid = current_sid().expect("current user SID");
+        assert!(!sid.is_empty());
+        let pid = std::process::id();
+        assert!(!is_system(pid, 1, &sid));
+        assert!(is_system(pid, 0, &sid));
+        assert!(is_system(pid, 1, &[]));
+    }
 
     #[test]
     fn hidden_gpu_load_goes_to_hip_processes_by_memory() {

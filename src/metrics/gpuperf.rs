@@ -5,8 +5,8 @@
 //! (Windows 7, old driver, no sensor) is just None.
 
 use windows::Win32::Foundation::LUID;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::core::{s, w};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::core::w;
 
 /// KMTQUERYADAPTERINFOTYPE values
 const KMTQAITYPE_ADAPTERADDRESS: i32 = 6;
@@ -200,10 +200,11 @@ impl GpuPerf {
     /// None when gdi32 lacks the D3DKMT entry points (Windows 7) or no adapter opens.
     pub fn new(luids: &[u64]) -> Option<Self> {
         unsafe {
-            let gdi = LoadLibraryW(w!("gdi32.dll")).ok()?;
-            let open: OpenFn = std::mem::transmute(GetProcAddress(gdi, s!("D3DKMTOpenAdapterFromLuid"))?);
-            let query: QueryFn = std::mem::transmute(GetProcAddress(gdi, s!("D3DKMTQueryAdapterInfo"))?);
-            let close: CloseFn = std::mem::transmute(GetProcAddress(gdi, s!("D3DKMTCloseAdapter"))?);
+            // Borrow the renderer's process-lifetime GDI module.
+            let gdi = GetModuleHandleW(w!("gdi32.dll")).ok()?;
+            let open: OpenFn = super::driver_symbol(gdi, c"D3DKMTOpenAdapterFromLuid")?;
+            let query: QueryFn = super::driver_symbol(gdi, c"D3DKMTQueryAdapterInfo")?;
+            let close: CloseFn = super::driver_symbol(gdi, c"D3DKMTCloseAdapter")?;
             let mut handles = Vec::new();
             for &luid in luids {
                 let mut o = OpenAdapterFromLuid { luid: LUID { LowPart: luid as u32, HighPart: (luid >> 32) as i32 }, adapter: 0 };

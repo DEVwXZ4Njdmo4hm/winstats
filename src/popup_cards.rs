@@ -64,7 +64,7 @@ mod style_tests {
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("previews");
         std::fs::create_dir_all(&out).unwrap();
         crate::i18n::set_language("de");
-        let mut m = crate::metrics::Metrics::new("C:", 8, &[], &[]);
+        let mut m = crate::metrics::Metrics::new(8, &[], &[]);
         m.begin_details();
         for _ in 0..3 {
             std::thread::sleep(std::time::Duration::from_millis(1100));
@@ -100,7 +100,7 @@ mod style_tests {
                 let accent = if style.system_accent() { crate::util::system_accent_for(light).unwrap() } else { crate::widgets::named_color("blue").unwrap() };
                 let theme = Theme {
                     text, dim, accent, outline: None, light, scale: 1.25, inner_h: 20, labels: true, font_scale: 1.0, split_pe: true, chart_w: 34.0, bar_w: 3.0,
-                    modes, label: None, net_rx: true, net_tx: true, net_bits: false, net_upload_first: false, temp_f: false, animate: true, battery_hours: 6, style, battery_view: Default::default(),
+                    modes, net_rx: true, net_tx: true, net_bits: false, net_upload_first: true, temp_f: false, animate: true, battery_hours: 6, style, battery_view: Default::default(),
                 };
                 for kind in 0..2 {
                     let w = theme.s(if kind == 0 { 400.0 } else { 300.0 } - 28.0);
@@ -110,7 +110,7 @@ mod style_tests {
                     let mut icons = crate::procicon::IconCache::default();
                     let (mut locks, mut frozen) = (Vec::new(), None);
                     let expanded = std::collections::HashSet::new();
-                    let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.4, max_rows: None, ping_edit: None, flipped: Box::leak(Box::new(std::collections::HashSet::new())), fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+                    let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.4, max_rows: None, flipped: Box::leak(Box::new(std::collections::HashSet::new())), fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
                     if kind == 0 {
                         battery_view::draw(&mut ui, &m.data);
                     } else {
@@ -177,7 +177,7 @@ mod style_tests {
             let (text, dim) = if light { (Color::rgb(0x1B, 0x1B, 0x1B), Color::rgba(0x1B, 0x1B, 0x1B, 165)) } else { (Color::rgb(255, 255, 255), Color::rgba(255, 255, 255, 197)) };
             let theme = Theme {
                 text, dim, accent: crate::widgets::named_color("blue").unwrap(), outline: None, light, scale: 1.25, inner_h: 30, labels: true, font_scale: 1.0, split_pe: true, chart_w: 48.0, bar_w: 3.0,
-                modes: [ColorMode::Accent; crate::widgets::MODULE_COUNT], label: None, net_rx: true, net_tx: true, net_bits: false, net_upload_first: false, temp_f: false, animate: false, battery_hours: 6, style: crate::style::Style::Windows, battery_view: Default::default(),
+                modes: [ColorMode::Accent; crate::widgets::MODULE_COUNT], net_rx: true, net_tx: true, net_bits: false, net_upload_first: true, temp_f: false, animate: false, battery_hours: 6, style: crate::style::Style::Windows, battery_view: Default::default(),
             };
             let w = theme.s(400.0 - 28.0);
             let mut c = Canvas::new();
@@ -187,7 +187,7 @@ mod style_tests {
             let (mut locks, mut frozen) = (Vec::new(), None);
             let mut expanded = std::collections::HashSet::new();
             expanded.insert("more:npu".to_string());
-            let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.4, max_rows: None, ping_edit: None, flipped: Box::leak(Box::new(std::collections::HashSet::new())), fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+            let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.4, max_rows: None, flipped: Box::leak(Box::new(std::collections::HashSet::new())), fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
             draw_npu(&mut ui, &d);
             let used = ui.y;
             // the strip's NPU widgets under the popup
@@ -222,7 +222,7 @@ mod style_tests {
         crate::i18n::set_language("en");
     }
 
-    /// `cargo test gpu_preview -- --ignored`: the GPU popup with a made-up load, its fold closed
+    /// `cargo test --release gpu_preview -- --ignored`: the GPU popup with a made-up load, its fold closed
     /// and open, to target/previews/gpu.bmp.
     #[test]
     #[ignore]
@@ -233,7 +233,7 @@ mod style_tests {
         use crate::widgets::{ColorMode, Theme};
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("previews");
         std::fs::create_dir_all(&out).unwrap();
-        crate::i18n::set_language("ru");
+        crate::i18n::set_language("zh");
         let mut d = crate::metrics::MetricsData::default();
         d.gpu_available = true;
         d.top_n = 5;
@@ -251,8 +251,8 @@ mod style_tests {
         for light in [false, true] {
             let (text, dim) = if light { (Color::rgb(0x1B, 0x1B, 0x1B), Color::rgba(0x1B, 0x1B, 0x1B, 165)) } else { (Color::rgb(255, 255, 255), Color::rgba(255, 255, 255, 197)) };
             let theme = Theme {
-                text, dim, accent: crate::widgets::named_color("blue").unwrap(), outline: None, light, scale: 1.25, inner_h: 30, labels: true, font_scale: 1.0, split_pe: true, chart_w: 48.0, bar_w: 3.0,
-                modes: [ColorMode::Accent; crate::widgets::MODULE_COUNT], label: None, net_rx: true, net_tx: true, net_bits: false, net_upload_first: false, temp_f: false, animate: false, battery_hours: 6, style: crate::style::Style::Windows, battery_view: Default::default(),
+                text, dim, light, scale: 1.25, inner_h: 30, chart_w: 48.0,
+                ..crate::widgets::test_theme(ColorMode::Accent)
             };
             let w = theme.s(400.0 - 28.0);
             let mut c = Canvas::new();
@@ -264,8 +264,22 @@ mod style_tests {
             if light {
                 expanded.insert("more:gpu".to_string());
             }
-            let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.4, max_rows: None, ping_edit: None, flipped: Box::leak(Box::new(std::collections::HashSet::new())), fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+            let flipped = std::collections::HashSet::new();
+            let mut ui = Ui {
+                c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(),
+                icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded,
+                proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(),
+                last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None,
+                anim_bg: Vec::new(), phase: 0.4, max_rows: None, flipped: &flipped, fold_open: false,
+                fold: Vec::new(), order: &[], drag: None, frows: Vec::new(),
+            };
             draw_gpu(&mut ui, &d);
+            let shown = |key: &str| ui.frows.iter().any(|row| row.0 == key);
+            for key in ["gpu.engine_3d", "gpu.engine_compute", "gpu.engine_copy", "gpu.engine_decode", "gpu.engine_encode", "gpu.mem_temp"] {
+                assert!(shown(key), "{key}");
+            }
+            assert_eq!(shown("gpu.engine_other"), light);
+            assert_eq!(shown("gpu.fan"), light);
             let used = ui.y;
             let pad = theme.s(14.0);
             let mut card = Canvas::new();

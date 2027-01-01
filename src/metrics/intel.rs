@@ -1,11 +1,10 @@
 //! Intel extras from the Graphics Control Library (ControlLib.dll, installed with the Arc and
-//! Xe drivers): power from the energy counters, fans, memory temperature, temperature where D3DKMT has none. Layouts
+//! Xe drivers): power from the energy counters, fans, memory temperature and GPU temperature
+//! where D3DKMT has none. Layouts
 //! follow igcl_api.h (ctl_power_telemetry_t version 1). Older drivers (UHD 6xx and earlier) do
 //! not ship the library; then nothing is added.
 
-use super::gpuperf::Perf;
-use windows::Win32::Foundation::HMODULE;
-use windows::core::PCSTR;
+use super::{DriverContext, driver_symbol, gpuperf::Perf};
 
 type Handle = *mut core::ffi::c_void;
 
@@ -134,45 +133,33 @@ impl Item {
 }
 
 type FnInit = unsafe extern "C" fn(*mut InitArgs, *mut Handle) -> i32;
-type FnClose = unsafe extern "C" fn(Handle) -> i32;
 type FnEnum = unsafe extern "C" fn(Handle, *mut u32, *mut Handle) -> i32;
 type FnProps = unsafe extern "C" fn(Handle, *mut AdapterProps) -> i32;
 type FnTelemetry = unsafe extern "C" fn(Handle, *mut Telemetry) -> i32;
 
 pub struct Intel {
-    api: Handle,
-    close: Option<FnClose>,
+    _context: DriverContext,
     telemetry: FnTelemetry,
     /// (adapter LUID, device handle, last (timestamp s, energy J))
     devices: Vec<(u64, Handle, Option<(f64, f64)>)>,
 }
 
-impl Drop for Intel {
-    fn drop(&mut self) {
-        if let Some(f) = self.close {
-            unsafe { f(self.api) };
-        }
-    }
-}
-
-unsafe fn sym<T: Copy>(lib: HMODULE, name: &[u8]) -> Option<T> {
-    let f = windows::Win32::System::LibraryLoader::GetProcAddress(lib, PCSTR(name.as_ptr()))?;
-    Some(std::mem::transmute_copy(&f))
-}
-
 impl Intel {
     pub fn new() -> Option<Self> {
-        let lib = crate::util::load_system_dll(windows::core::w!("ControlLib.dll"))?;
+        let module = crate::util::load_driver_dll(&crate::util::system_file("ControlLib.dll")?)?;
         unsafe {
-            let init: FnInit = sym(lib, b"ctlInit\0")?;
-            let enumerate: FnEnum = sym(lib, b"ctlEnumerateDevices\0")?;
-            let props: FnProps = sym(lib, b"ctlGetDeviceProperties\0")?;
-            let telemetry: FnTelemetry = sym(lib, b"ctlPowerTelemetryGet\0")?;
+            let lib = *module;
+            let init: FnInit = driver_symbol(lib, c"ctlInit")?;
+            let close = driver_symbol(lib, c"ctlClose")?;
+            let enumerate: FnEnum = driver_symbol(lib, c"ctlEnumerateDevices")?;
+            let props: FnProps = driver_symbol(lib, c"ctlGetDeviceProperties")?;
+            let telemetry: FnTelemetry = driver_symbol(lib, c"ctlPowerTelemetryGet")?;
             let mut args = InitArgs { size: std::mem::size_of::<InitArgs>() as u32, app_version: 1 << 16 | 1, flags: 1, ..Default::default() };
             let mut api: Handle = std::ptr::null_mut();
             if init(&mut args, &mut api) != 0 || api.is_null() {
                 return None;
             }
+            let context = DriverContext { handle: api, close, _module: module };
             let mut n = 0u32;
             if enumerate(api, &mut n, std::ptr::null_mut()) != 0 || n == 0 {
                 return None;
@@ -197,7 +184,7 @@ impl Intel {
             if devices.is_empty() {
                 return None;
             }
-            Some(Self { api, close: sym(lib, b"ctlClose\0"), telemetry, devices })
+            Some(Self { _context: context, telemetry, devices })
         }
     }
 
@@ -211,10 +198,9 @@ impl Intel {
             return;
         }
         let unit = |i: &Item, u: u32| if i.units == u { i.get() } else { None };
-        if p.temp.is_none() {
-            p.temp = unit(&t.gpu_temp, UNITS_CELSIUS).filter(|c| *c > 0.0 && *c < 150.0).map(|c| c as f32);
-        }
-        p.mem_temp = unit(&t.vram_temp, UNITS_CELSIUS).filter(|c| *c > 0.0 && *c < 150.0).map(|c| c as f32).or(p.mem_temp);
+        let celsius = |i: &Item| unit(i, UNITS_CELSIUS).filter(|c| *c > 0.0 && *c < 150.0).map(|c| c as f32);
+        p.temp = p.temp.or_else(|| celsius(&t.gpu_temp));
+        p.mem_temp = celsius(&t.vram_temp).or(p.mem_temp);
         // board energy where the card reports it, else the GPU chip's; watts from the change
         let card = unit(&t.card_energy, UNITS_JOULES);
         let energy = card.or_else(|| unit(&t.gpu_energy, UNITS_JOULES));
@@ -233,9 +219,8 @@ impl Intel {
             }
             dev.2 = Some((s, e));
         }
-        // one entry per fan, in rpm or in percent; an entry marked supported is a real sensor, so
-        // its 0 is a stopped fan
-        if let Some(pct) = t.fan.iter().find_map(|f| unit(f, UNITS_PERCENT)).filter(|r| (0.0..=100.0).contains(r)) {
+        // Supported entries report either duty or RPM. Zero RPM means a stopped fan.
+        if let Some(pct) = t.fan.iter().filter_map(|f| unit(f, UNITS_PERCENT)).find(|r| (0.0..=100.0).contains(r)) {
             p.fan_pct = Some(pct as u32);
         }
         p.set_fans(t.fan.iter().filter_map(|f| unit(f, UNITS_RPM)).filter(|r| *r >= 0.0).map(|r| r as u32), true);

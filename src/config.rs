@@ -21,8 +21,6 @@ pub struct Config {
     pub labels: bool,
     /// Colour cpu bars by utilisation (green/yellow/red) instead of a single accent colour.
     pub utilization_colors: bool,
-    /// Drive letter for the disk widget free-space readout.
-    pub disk: String,
     /// Accent colour: palette name ("system", "blue", "green", ...) or hex like "#2E7CF6".
     pub accent: String,
     /// Box outlines and labels of the widgets, for a light and a dark taskbar: palette name or
@@ -43,7 +41,7 @@ pub struct Config {
     pub split_pe_cores: bool,
     /// Width of line/network/disk chart widgets in DIP: 34 | 48 | 64 | 96
     pub chart_width: u32,
-    /// Width of one core bar in the CPU bar chart, the same for every machine: "small" | "medium" | "large"
+    /// Width of one core bar in the CPU bar chart: "small" | "medium" | "large"
     pub bar_width: String,
     /// Rows in the popup process lists: 5 | 10 | 15 | 20
     pub top_processes: u32,
@@ -60,21 +58,16 @@ pub struct Config {
     pub battery_view: String,
     /// The GPU popup's process list ordered by video memory instead of GPU load
     pub gpu_procs_by_vram: bool,
-    /// How many times winstats has started (the agent hint waits for the second start)
-    pub launches: u32,
-    /// The "watch other computers too?" question was asked
-    pub agent_hint_shown: bool,
     /// The NPU widget was put on the strip once (a configuration from before the NPU module gets
     /// it on the first start on a machine with an NPU; removed after that, it stays away)
     pub npu_shown: bool,
     /// This machine's popup rows ("cpu.idle", "gpu.load") whose place is flipped from the
     /// default: shown with the fold closed instead of only under "More", or the other way round.
-    /// Each remote machine has its own (`RemoteCfg::popup_rows`).
     pub popup_rows: Vec<String>,
     /// Order of this machine's popup rows the user dragged ("cpu.load", "cpu.uptime", ...); rows
     /// not listed follow the listed row they come after by default
     pub popup_order: Vec<String>,
-    /// Vertical taskbar: chart widgets (by name, e.g. "cpu_line", "node1/net_chart") drawn across
+    /// Vertical taskbar: chart widgets (e.g. "cpu_line") drawn across
     /// the full width of the taskbar, which shows a longer history.
     pub stretched: Vec<String>,
     /// UI language: "auto" (Windows UI language) or a locale code such as "en", "de", "zh-Hant".
@@ -82,13 +75,10 @@ pub struct Config {
     /// Network interfaces (by alias, e.g. "Wi-Fi") left out of the widget and the chart.
     pub net_disabled: Vec<String>,
     /// Network speed display: "bytes" (B/s, binary prefixes) | "bits" (bps, decimal prefixes).
-    /// Applies to local and remote widgets and popups; other values use bytes.
     pub net_unit: String,
-    /// Put upload above download in local and remote network speed widgets.
+    /// Put upload above download in the network speed widget.
     pub net_upload_first: bool,
-    /// Temperature display: "celsius" (°C) | "fahrenheit" (°F). Applies to the CPU, GPU and
-    /// disk temperatures in the popups, local and remote; other values use celsius. Sensors
-    /// and the remote protocol always speak Celsius; the conversion happens at display time.
+    /// Temperature display for CPU, GPU and disks. Sensor readings stay in Celsius.
     pub temp_unit: String,
     /// Physical disks (by model) left out of the widget and the chart.
     pub disks_disabled: Vec<String>,
@@ -97,27 +87,7 @@ pub struct Config {
     /// Series drawn in the network popup chart (clicking Download / Upload toggles them).
     pub net_chart_rx: bool,
     pub net_chart_tx: bool,
-    /// Host the network popup pings for the latency and jitter rows; empty switches it off.
-    pub ping_host: String,
-    /// A second host pinged alongside the first (empty = none).
-    pub ping_host2: String,
-    /// The user's own DNS servers for the network popup's "Custom" choice, comma separated.
-    pub dns_custom: String,
-    /// Listen for winstats-agent beacons on the network (Remote menu).
-    pub discovery: bool,
-    /// Remote machines by key; widgets refer to them as "<key>/<widget>".
-    pub remotes: BTreeMap<String, RemoteCfg>,
-    /// Act as an agent: announce this machine and serve its metrics to other winstats.
-    pub share: bool,
-    /// identity used when sharing; generated once
-    pub share_id: String,
-    /// name announced when sharing; empty = computer name
-    pub share_name: String,
-    pub share_port: u16,
-    /// masters must present this token when sharing is on; empty = anyone on the network
-    pub share_token: String,
-    /// How the strip is hosted: "auto" (floating on Windows 7, embedded otherwise),
-    /// "embedded" (child of the taskbar) or "floating" (always-on-top window over the taskbar).
+    /// "auto" and "embedded" use a child of the taskbar. "floating" uses a top-level window.
     pub mode: String,
     /// Smooth popup animations (the battery power flow); off also when Windows turns animation
     /// effects off or energy saver is on.
@@ -149,7 +119,6 @@ impl Default for Config {
             update_ms: 1000,
             labels: true,
             utilization_colors: false,
-            disk: "C:".into(),
             accent: "blue".into(),
             outline_light: String::new(),
             outline_dark: String::new(),
@@ -170,8 +139,6 @@ impl Default for Config {
             mem_breakdown_bar: false,
             battery_view: "horizontal".into(),
             gpu_procs_by_vram: false,
-            launches: 0,
-            agent_hint_shown: false,
             npu_shown: false,
             popup_rows: Vec::new(),
             popup_order: Vec::new(),
@@ -179,80 +146,16 @@ impl Default for Config {
             language: "auto".into(),
             net_disabled: Vec::new(),
             net_unit: "bytes".into(),
-            net_upload_first: false,
+            net_upload_first: true,
             temp_unit: "celsius".into(),
             disks_disabled: Vec::new(),
             gpu_disabled: Vec::new(),
             net_chart_rx: true,
             net_chart_tx: true,
-            ping_host: "1.1.1.1".into(),
-            ping_host2: String::new(),
-            dns_custom: String::new(),
-            discovery: false,
-            remotes: BTreeMap::new(),
-            share: false,
-            share_id: String::new(),
-            share_name: String::new(),
-            share_port: 47778,
-            share_token: String::new(),
             animations: true,
             style: "windows".into(),
             battery_history_hours: 6,
             animation_mode: "auto".into(),
-        }
-    }
-}
-
-/// One remote machine (a winstats-agent).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct RemoteCfg {
-    /// the agent's installation id from its beacon; the binding survives renames and new IPs
-    pub id: String,
-    /// last name the agent announced
-    pub name: String,
-    /// "host:port"; learned from the beacon, or typed in for machines discovery cannot reach
-    pub address: String,
-    pub enabled: bool,
-    /// vertical label next to this machine's widgets (up to 4 characters)
-    pub label: String,
-    pub token: String,
-    /// colour mode per module, like `colors`
-    pub colors: BTreeMap<String, String>,
-    pub net_disabled: Vec<String>,
-    pub disks_disabled: Vec<String>,
-    /// vertical label next to this machine's widgets on / off (the global `labels` still rules)
-    pub labels: bool,
-    /// divider between P and E cores (and clusters) in this machine's bar chart
-    pub split_pe: bool,
-    /// P-cores first, then E-cores, instead of the hardware order the agent reports
-    pub group_pe: bool,
-    /// this machine's popup rows shown or folded away against the default, like `Config::popup_rows`
-    pub popup_rows: Vec<String>,
-    /// this machine's order of the popup rows, like `Config::popup_order`
-    pub popup_order: Vec<String>,
-    /// this machine's battery widget layout, like `Config::battery_view`
-    pub battery_view: String,
-}
-
-impl Default for RemoteCfg {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            name: String::new(),
-            address: String::new(),
-            enabled: false,
-            label: String::new(),
-            token: String::new(),
-            colors: BTreeMap::new(),
-            net_disabled: Vec::new(),
-            disks_disabled: Vec::new(),
-            labels: true,
-            split_pe: true,
-            group_pe: false,
-            popup_rows: Vec::new(),
-            popup_order: Vec::new(),
-            battery_view: "horizontal".into(),
         }
     }
 }
@@ -262,26 +165,35 @@ impl Config {
         crate::util::config_dir().join("config.toml")
     }
 
-    /// Load the config; write a default file if none exists.
+    /// Serde ignores unknown settings, including entire tables. Filter the open-ended
+    /// colour map before decoding its values, and keep widget and layout indices aligned.
+    fn parse(text: &str) -> Result<Self, toml::de::Error> {
+        let mut table: toml::Table = toml::from_str(text)?;
+        if let Some(colors) = table.get_mut("colors").and_then(toml::Value::as_table_mut) {
+            colors.retain(|name, _| crate::widgets::MODULES.iter().any(|&kind| crate::module_key(kind) == name));
+        }
+        let mut cfg: Self = toml::Value::Table(table).try_into()?;
+        cfg.widgets.retain(|name| crate::widgets::is_known(name));
+        cfg.stretched.retain(|name| crate::widgets::is_chart(name));
+        Ok(cfg)
+    }
+
+    /// The first launch saves the defaults after checking local hardware.
     pub fn load() -> Config {
         let path = Self::path();
         match std::fs::read_to_string(&path) {
-            Ok(s) => match toml::from_str::<Config>(&s) {
+            Ok(s) => match Self::parse(&s) {
                 Ok(c) => c,
                 Err(e) => {
                     crate::log!("config parse error: {e}; using defaults");
                     Config::default()
                 }
             },
-            Err(_) => {
-                let c = Config::default();
-                c.save();
-                c
-            }
+            Err(_) => Config::default(),
         }
     }
 
-    /// Write the config back (comments in the file are not preserved).
+    /// Only known settings are written back.
     pub fn save(&self) {
         let path = Self::path();
         if let Some(dir) = path.parent() {
@@ -289,7 +201,7 @@ impl Config {
         }
         match toml::to_string_pretty(self) {
             Ok(s) => {
-                let header = "# winstats configuration\n# widgets: cpu_bars, cpu_line, cpu_mini, gpu, gpu_line, npu, npu_line, mem,\n#          mem_line, disk, disk_chart, net, net_chart, battery\n\n";
+                let header = "# winstats configuration\n# widgets: cpu_bars, cpu_line, cpu_mini, gpu, gpu_line, npu, npu_line, mem,\n#          mem_line, mem_text, disk, disk_chart, net, net_chart, battery\n\n";
                 if let Err(e) = std::fs::write(&path, format!("{header}{s}")) {
                     crate::log!("config save failed: {e}");
                 }
@@ -308,10 +220,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_configs_default_to_byte_rates() {
-        let cfg: Config = toml::from_str("update_ms = 2000\nwidgets = [\"net\", \"disk\"]").unwrap();
+    fn unknown_settings_and_tables_do_not_reset_local_preferences() {
+        let old = r#"
+            widgets = ["net", "node/cpu_line", "unknown", "disk"]
+            stretched = ["node/net_chart", "cpu_line"]
+            update_ms = 2500
+            share = true
+            discovery = true
+            ping_host = "unused"
+            future_option = [1, 2]
+            [colors]
+            disk = "orange"
+            future_module = { color = "red" }
+            [remotes.node]
+            enabled = true
+            [remotes.node.colors]
+            cpu = "green"
+            [[future.table]]
+            value = true
+        "#;
+        let cfg = Config::parse(old).unwrap();
+        assert_eq!(cfg.widgets, ["net", "disk"]);
+        assert_eq!(cfg.stretched, ["cpu_line"]);
+        assert_eq!(cfg.update_ms, 2500);
+        assert_eq!(cfg.colors.len(), 1);
+        assert_eq!(cfg.colors["disk"], "orange");
+        let saved = toml::to_string_pretty(&cfg).unwrap();
+        assert!(!saved.contains("node") && !saved.contains("share") && !saved.contains("future"));
+        assert_eq!(Config::parse(&saved).unwrap().widgets, cfg.widgets);
+    }
+
+    #[test]
+    fn invalid_known_settings_are_still_reported() {
+        assert!(Config::parse("update_ms = 'bad'").is_err());
+        assert!(Config::parse("[colors]\nnet = 7").is_err());
+    }
+
+    #[test]
+    fn old_configs_default_to_byte_rates_with_upload_on_top() {
+        let cfg = Config::parse("update_ms = 2000\nwidgets = [\"net\", \"disk\"]").unwrap();
         assert_eq!(cfg.net_unit, "bytes");
-        assert!(!cfg.net_upload_first);
+        assert!(cfg.net_upload_first);
         assert_eq!(cfg.update_ms, 2000);
         assert_eq!(cfg.widgets, vec!["net", "disk"]);
     }
@@ -328,10 +277,12 @@ mod tests {
 
     #[test]
     fn network_speed_order_survives_config_round_trip() {
-        for upload_first in [false, true] {
-            let cfg: Config = toml::from_str(&format!("net_upload_first = {upload_first}")).unwrap();
-            let loaded: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        for upload_first in [true, false] {
+            let cfg = Config::parse(&format!("net_unit = 'bits'\nnet_upload_first = {upload_first}")).unwrap();
+            let saved = toml::to_string_pretty(&cfg).unwrap();
+            let loaded = Config::parse(&saved).unwrap();
             assert_eq!(loaded.net_upload_first, upload_first);
+            assert_eq!(loaded.net_unit, "bits");
         }
     }
 

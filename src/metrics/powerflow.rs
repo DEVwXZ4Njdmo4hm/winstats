@@ -123,9 +123,8 @@ mod tests {
         assert!(split(&t).total.is_nan());
         t.estimate = Some((25.0, None));
         assert_eq!(split(&t).total, 25.0);
-        // a measured platform draw above the charger's rating is a glitch too
+        // the same ceiling applies to measured platform draw
         let mut t = tel(Some(true), Some(0), Some(400.0));
-        t.source_w = Some(140);
         assert!(split(&t).total.is_nan());
         t.meters[0].watts = 30.0;
         assert_eq!(split(&t).total, 30.0);
@@ -213,15 +212,8 @@ impl Split {
     pub const NONE: Split = Split { total: f32::NAN, parts: [f32::NAN; 6] };
 }
 
-/// The most a battery machine can draw, W: a little over its charger's rating where it reports
-/// one, else what the largest laptop chargers give. A measured or estimated draw above it is a
-/// glitch or a model gone astray, not a reading: it is left out of the split and the history.
-pub fn ceiling(t: &Telemetry) -> f32 {
-    match t.source_w.filter(|w| *w >= 5) {
-        Some(w) => w as f32 * 1.25,
-        None => 330.0,
-    }
-}
+/// Discard implausible sensor readings and estimates above this many watts.
+pub const MAX_DRAW_W: f32 = 330.0;
 
 pub fn split(t: &Telemetry) -> Split {
     use super::power::MeterRole;
@@ -249,7 +241,7 @@ pub fn split(t: &Telemetry) -> Split {
         Some(v) => Some(v),
         None => (t.on_ac == Some(true)).then_some(t.estimate).flatten().map(|e| e.0).filter(|w| *w >= chip.unwrap_or(0.0)),
     };
-    let Some(total) = total.filter(|v| v.is_finite() && *v >= 0.0 && *v <= ceiling(t)) else {
+    let Some(total) = total.filter(|v| v.is_finite() && *v >= 0.0 && *v <= MAX_DRAW_W) else {
         return Split { total: f32::NAN, parts };
     };
     let rest = (total - chip.unwrap_or(0.0)).max(0.0);

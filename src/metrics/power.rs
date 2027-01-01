@@ -118,7 +118,9 @@ pub struct Cell {
     pub cycles: Option<u32>,
     pub temp_c: Option<f32>,
     pub charging: bool,
+    #[expect(dead_code, reason = "Raw driver flag retained in the live_probe debug dump")]
     pub discharging: bool,
+    #[expect(dead_code, reason = "Raw driver flag retained in the live_probe debug dump")]
     pub on_line: bool,
 }
 
@@ -153,8 +155,6 @@ pub struct Telemetry {
     /// seconds of battery left, Windows' own estimate while discharging
     pub remaining_secs: Option<u32>,
     pub source: Option<(SourceKind, Option<u32>)>,
-    /// the charger's rating, W, where the machine reports it (a Mac through its agent)
-    pub source_w: Option<u32>,
     pub meters: Vec<MeterChannel>,
     /// the same channels averaged over `METER_AVG_SECS`, to set against the gauge's rate
     pub meters_avg: Vec<MeterChannel>,
@@ -796,16 +796,17 @@ fn worker(shared: Arc<(Mutex<Shared>, Condvar)>) {
     let mut meter_at: Option<f64> = None;
     loop {
         // batteries come and go (docks, swappable packs): enumerate again now and then
-        if enumerated_at.map_or(true, |t| t.elapsed() > Duration::from_secs(120)) || devices.is_empty() && enumerated_at.map_or(true, |t| t.elapsed() > Duration::from_secs(30)) {
+        let rescan_after = Duration::from_secs(if devices.is_empty() { 30 } else { 120 });
+        if enumerated_at.is_none_or(|t| t.elapsed() > rescan_after) {
             enumerated_at = Some(Instant::now());
             let paths = interface_paths(&GUID_DEVCLASS_BATTERY);
             devices.retain(|d| paths.contains(&d.path));
             for p in paths {
-                if !devices.iter().any(|d| d.path == p) {
-                    if let Some(d) = Device::open(&p) {
-                        devices.push(d);
-                    }
+                if devices.iter().any(|d| d.path == p) {
+                    continue;
                 }
+                let Some(device) = Device::open(&p) else { continue };
+                devices.push(device);
             }
         }
         let mut t = Telemetry { at_unix: now_unix(), ..Default::default() };
@@ -992,7 +993,8 @@ mod tests {
         let mut t = Telemetry::default();
         system_status(&mut t);
         for p in &paths {
-            match Device::open(p) {
+            let device = Device::open(p);
+            match device {
                 Some(mut d) => {
                     let s = d.sample();
                     println!("{s:#?}");

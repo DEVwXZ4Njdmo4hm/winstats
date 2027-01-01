@@ -9,7 +9,7 @@ const DRIVE_CDROM: u32 = 5;
 
 #[derive(Clone, Debug)]
 pub struct Drive {
-    /// "C:" locally, a mount point ("/", "/home") on remote machines
+    /// Windows drive letter, e.g. "C:"
     pub name: String,
     pub label: String,
     /// "" for fixed disks, "USB" for removable, "DVD" for optical

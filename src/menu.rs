@@ -13,7 +13,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::PWSTR;
+use windows::core::{BOOL, PWSTR};
 
 /// Per-tracking state the hook needs. Function pointers rather than closures: the hook is a
 /// plain `extern "system"` callback.
@@ -36,7 +36,7 @@ thread_local! {
 /// Height of the check-mark cell for `dpi`, the size a swatch should have.
 fn check_size(dpi: u32) -> i32 {
     type ForDpi = unsafe extern "system" fn(i32, u32) -> i32;
-    let px = match crate::util::user32_proc("GetSystemMetricsForDpi") {
+    let px = match crate::util::user32_proc(windows::core::s!("GetSystemMetricsForDpi")) {
         Some(p) => unsafe {
             let f: ForDpi = std::mem::transmute(p);
             f(SM_CYMENUCHECK.0, dpi)
@@ -49,15 +49,6 @@ fn check_size(dpi: u32) -> i32 {
 /// A rounded square of `c` with a slightly darker 1 px rim (keeps white visible on a light
 /// menu). Premultiplied 32-bit DIB, as themed menus expect for `hbmpItem`.
 pub fn swatch(c: Color, dpi: u32) -> Option<HBITMAP> {
-    mark(c, dpi, false)
-}
-
-/// A small round dot of `c` (a remote machine that answers), drawn like `swatch`.
-pub fn dot(c: Color, dpi: u32) -> Option<HBITMAP> {
-    mark(c, dpi, true)
-}
-
-fn mark(c: Color, dpi: u32, round: bool) -> Option<HBITMAP> {
     let s = check_size(dpi);
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -75,7 +66,7 @@ fn mark(c: Color, dpi: u32, round: bool) -> Option<HBITMAP> {
     let hbm = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }.ok()?;
     if bits.is_null() {
         unsafe {
-            let _ = DeleteObject(hbm);
+            let _ = DeleteObject(hbm.into());
         }
         return None;
     }
@@ -84,11 +75,7 @@ fn mark(c: Color, dpi: u32, round: bool) -> Option<HBITMAP> {
     let half = s as f32 / 2.0;
     let radius = (s as f32 * 0.28).max(2.0);
     // signed distance to a rounded square centred on the bitmap, `inset` px inside the edge
-    let dot_r = s as f32 * 0.22;
     let inside = |x: f32, y: f32, inset: f32| -> bool {
-        if round {
-            return ((x - half).powi(2) + (y - half).powi(2)).sqrt() < dot_r + 0.5 - inset;
-        }
         let h = half - inset - radius;
         let dx = (x - half).abs() - h;
         let dy = (y - half).abs() - h;
@@ -127,7 +114,7 @@ fn mark(c: Color, dpi: u32, round: bool) -> Option<HBITMAP> {
 /// Put `bmp` into the check column of the item at `pos`.
 pub unsafe fn set_item_bitmap(menu: HMENU, pos: u32, bmp: HBITMAP) {
     let info = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_BITMAP, hbmpItem: bmp, ..Default::default() };
-    let _ = unsafe { SetMenuItemInfoW(menu, pos, TRUE, &info) };
+    let _ = unsafe { SetMenuItemInfoW(menu, pos, true, &info) };
 }
 
 /// Release every swatch made since the last call. Only after the menu is destroyed.
@@ -135,7 +122,7 @@ pub fn free_bitmaps() {
     BITMAPS.with(|b| {
         for hbm in b.borrow_mut().drain(..) {
             unsafe {
-                let _ = DeleteObject(hbm);
+                let _ = DeleteObject(hbm.into());
             }
         }
     });
@@ -148,7 +135,7 @@ pub fn free_bitmaps() {
 pub unsafe fn track(owner: HWND, root: HMENU, pt: POINT, align: TRACK_POPUP_MENU_FLAGS, sticky: fn(u32) -> bool, apply: fn(u32), rebuild: fn() -> Option<HMENU>) -> u32 {
     TRACK.with(|t| *t.borrow_mut() = Some(Track { owner, root, sticky, apply, rebuild, swallow_up: false }));
     let hook = unsafe { SetWindowsHookExW(WH_MSGFILTER, Some(hook_proc), None, GetCurrentThreadId()) }.ok();
-    let r = unsafe { TrackPopupMenu(root, TPM_RETURNCMD | TPM_RIGHTBUTTON | align, pt.x, pt.y, 0, owner, None) };
+    let r = unsafe { TrackPopupMenu(root, TPM_RETURNCMD | TPM_RIGHTBUTTON | align, pt.x, pt.y, None, owner, None) };
     if let Some(h) = hook {
         unsafe {
             let _ = UnhookWindowsHookEx(h);
@@ -191,11 +178,11 @@ unsafe fn sticky_click(msg: &MSG) -> bool {
     if hwnd.is_invalid() || !is_menu_window(hwnd) {
         return false;
     }
-    let hmenu = HMENU(unsafe { SendMessageW(hwnd, MN_GETHMENU, WPARAM(0), LPARAM(0)) }.0 as *mut _);
+    let hmenu = HMENU(unsafe { SendMessageW(hwnd, MN_GETHMENU, None, None) }.0 as *mut _);
     if hmenu.is_invalid() {
         return false;
     }
-    let idx = unsafe { MenuItemFromPoint(owner, hmenu, pt) };
+    let idx = unsafe { MenuItemFromPoint(Some(owner), hmenu, pt) };
     if idx < 0 {
         return false;
     }
@@ -226,7 +213,7 @@ unsafe fn sticky_click(msg: &MSG) -> bool {
 unsafe extern "system" fn redraw_menu_window(hwnd: HWND, _: LPARAM) -> BOOL {
     if is_menu_window(hwnd) {
         unsafe {
-            let _ = RedrawWindow(hwnd, None, None, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
+            let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
         }
     }
     TRUE
@@ -236,7 +223,7 @@ unsafe extern "system" fn redraw_menu_window(hwnd: HWND, _: LPARAM) -> BOOL {
 /// `dst`, recursing into submenus. Items are matched by position and command id; where the
 /// two trees differ the item is left alone.
 unsafe fn sync_tree(dst: HMENU, src: HMENU) {
-    let n = unsafe { GetMenuItemCount(dst).min(GetMenuItemCount(src)) };
+    let n = unsafe { GetMenuItemCount(Some(dst)).min(GetMenuItemCount(Some(src))) };
     for i in 0..n {
         let (ds, ss) = unsafe { (GetSubMenu(dst, i), GetSubMenu(src, i)) };
         if ds.is_invalid() != ss.is_invalid() {
@@ -248,7 +235,7 @@ unsafe fn sync_tree(dst: HMENU, src: HMENU) {
             continue;
         }
         let mut info = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_STATE | MIIM_BITMAP, ..Default::default() };
-        if unsafe { GetMenuItemInfoW(src, i as u32, TRUE, &mut info) }.is_err() {
+        if unsafe { GetMenuItemInfoW(src, i as u32, true, &mut info) }.is_err() {
             continue;
         }
         // keep the highlight where the open menu has it
@@ -266,6 +253,6 @@ unsafe fn sync_tree(dst: HMENU, src: HMENU) {
             set.fMask |= MIIM_STRING;
             set.dwTypeData = PWSTR(buf.as_mut_ptr());
         }
-        let _ = unsafe { SetMenuItemInfoW(dst, i as u32, TRUE, &set) };
+        let _ = unsafe { SetMenuItemInfoW(dst, i as u32, true, &set) };
     }
 }

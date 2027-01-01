@@ -2,11 +2,11 @@
 //! (the acrylic of the system flyouts, with their shadow and rounded corners), or on Windows 10
 //! the undocumented accent policy. Windows without either keep a self-drawn layered window.
 
-use windows::Win32::Foundation::{BOOL, HWND};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::MARGINS;
-use windows::core::{s, w};
+use windows::core::{s, w, BOOL};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mode {

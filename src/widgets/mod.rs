@@ -49,18 +49,16 @@ pub struct Theme {
     pub bar_w: f32,
     /// colour mode per module, indexed like MODULES
     pub modes: [ColorMode; MODULE_COUNT],
-    /// vertical label for every widget drawn with this theme (remote machines); None = module name
-    pub label: Option<String>,
     /// how the battery widget is laid out (Battery > View)
     pub battery_view: BatteryView,
     /// series shown in the network popup chart
     pub net_rx: bool,
     pub net_tx: bool,
-    /// Show local and remote network speeds in bits per second.
+    /// Show network speeds in bits per second.
     pub net_bits: bool,
-    /// Put upload above download in the two-row network speed widget.
+    /// Put upload above download in the network speed widget.
     pub net_upload_first: bool,
-    /// Show local and remote temperatures in Fahrenheit.
+    /// Show temperatures in Fahrenheit.
     pub temp_f: bool,
     /// popup animations allowed (config, Windows animation effects)
     pub animate: bool,
@@ -90,14 +88,6 @@ impl Theme {
     /// Fixed-size font (vertical labels).
     fn font_fixed(&self, dip: f32, weight: i32) -> FontSpec {
         FontSpec { px: self.s(dip), weight }
-    }
-
-    /// Vertical label of a widget: the machine's label for remote widgets, the module's otherwise.
-    pub fn label(&self, k: Kind) -> String {
-        match &self.label {
-            Some(l) if !l.is_empty() => l.chars().take(LABEL_MAX).collect::<String>().to_uppercase(),
-            _ => short_label(k).to_string(),
-        }
     }
 
     pub fn mode(&self, k: Kind) -> ColorMode {
@@ -227,57 +217,30 @@ const _: () = assert!(MODULES.len() == MODULE_COUNT);
 
 /// True for the history-chart widgets (the ones that can be stretched on a vertical taskbar).
 pub fn is_chart(name: &str) -> bool {
-    let n = split_name(name).1;
-    n.ends_with("_line") || n.ends_with("_chart")
-}
-
-/// "pi4/cpu_line" -> ("pi4", "cpu_line"); "cpu_line" -> ("", "cpu_line").
-pub fn split_name(name: &str) -> (&str, &str) {
-    match name.find('/') {
-        Some(p) => (&name[..p], &name[p + 1..]),
-        None => ("", name),
-    }
+    is_known(name) && (name.ends_with("_line") || name.ends_with("_chart"))
 }
 
 fn catalog_index(name: &str) -> Option<usize> {
-    let (_, base) = split_name(name);
-    CATALOG.iter().position(|(_, n, _)| *n == base)
+    CATALOG.iter().position(|(_, n, _)| *n == name)
 }
 
-/// (source, module) a config name belongs to; None for unknown widgets.
-fn block_key(name: &str) -> Option<(String, Kind)> {
-    let (src, _) = split_name(name);
-    catalog_index(name).map(|i| (src.to_string(), CATALOG[i].0))
+fn widget_kind(name: &str) -> Option<Kind> {
+    catalog_index(name).map(|i| CATALOG[i].0)
 }
 
-/// Enable or disable a widget in the config list, keeping widgets of one module (of one
-/// machine) together. Remote names carry their machine as a prefix: "pi4/cpu_line".
+/// Enable or disable a widget, keeping the widgets of each module together.
 pub fn toggle_widget(list: &mut Vec<String>, name: &str) {
     if let Some(i) = list.iter().position(|n| n == name) {
         list.remove(i);
         return;
     }
     let Some(idx) = catalog_index(name) else { return };
-    let Some(key) = block_key(name) else { return };
-    if let Some(pos) = list.iter().rposition(|n| block_key(n).as_ref() == Some(&key)) {
-        list.insert(pos + 1, name.to_string());
-        return;
-    }
-    if key.0.is_empty() {
-        // local: module order of the catalog, before any remote widget
-        let pos = list
-            .iter()
-            .position(|n| {
-                let (src, _) = split_name(n);
-                !src.is_empty() || catalog_index(n).map(|j| j > idx).unwrap_or(false)
-            })
-            .unwrap_or(list.len());
-        list.insert(pos, name.to_string());
-    } else {
-        // remote: after the last widget of the same machine, else at the end
-        let pos = list.iter().rposition(|n| split_name(n).0 == key.0).map(|p| p + 1).unwrap_or(list.len());
-        list.insert(pos, name.to_string());
-    }
+    let kind = CATALOG[idx].0;
+    let pos = list.iter().rposition(|n| widget_kind(n) == Some(kind))
+        .map(|i| i + 1)
+        .or_else(|| list.iter().position(|n| catalog_index(n).is_some_and(|j| j > idx)))
+        .unwrap_or(list.len());
+    list.insert(pos, name.to_string());
 }
 
 /// True for a name the builder understands.
@@ -285,112 +248,60 @@ pub fn is_known(name: &str) -> bool {
     catalog_index(name).is_some()
 }
 
-/// Drop unknown names (and remote widgets of machines that are no longer configured) so
-/// config indices line up with the built widget list.
-pub fn normalize(list: &mut Vec<String>, remotes: &[String]) {
-    list.retain(|n| {
-        let (src, _) = split_name(n);
-        let ok = is_known(n) && (src.is_empty() || remotes.iter().any(|r| r == src));
-        if !ok {
-            crate::log!("unknown widget '{n}' in config, dropped");
-        }
-        ok
-    });
-}
-
-/// Move every local widget of `kind` one block to the left (-1) or right (+1).
+/// Move the module as one block, even if its widgets were dragged apart.
 pub fn move_module(list: &mut Vec<String>, kind: Kind, dir: i32) {
-    move_block(list, &(String::new(), kind), dir)
-}
-
-/// Move every widget of a remote machine (all its modules) one block to the left or right.
-pub fn move_source(list: &mut Vec<String>, source: &str, dir: i32) {
-    // blocks by machine only: local widgets keep their module blocks
-    let key = |n: &str| -> Option<(String, Kind)> {
-        let (src, _) = split_name(n);
-        if src.is_empty() {
-            block_key(n)
+    let mut blocks: Vec<(Kind, Vec<String>)> = Vec::new();
+    for name in list.iter() {
+        let Some(k) = widget_kind(name) else { continue };
+        if let Some((_, names)) = blocks.iter_mut().find(|(key, _)| *key == k) {
+            names.push(name.clone());
         } else {
-            Some((src.to_string(), Kind::Cpu))
-        }
-    };
-    move_by(list, &(source.to_string(), Kind::Cpu), dir, key)
-}
-
-fn move_block(list: &mut Vec<String>, which: &(String, Kind), dir: i32) {
-    move_by(list, which, dir, block_key)
-}
-
-fn move_by(list: &mut Vec<String>, which: &(String, Kind), dir: i32, key: impl Fn(&str) -> Option<(String, Kind)>) {
-    // blocks of consecutive entries, in list order
-    let mut blocks: Vec<((String, Kind), Vec<String>)> = Vec::new();
-    for n in list.iter() {
-        let Some(k) = key(n) else { continue };
-        match blocks.last_mut() {
-            Some((bk, names)) if *bk == k => names.push(n.clone()),
-            _ => blocks.push((k, vec![n.clone()])),
+            blocks.push((k, vec![name.clone()]));
         }
     }
-    // merge scattered blocks of the same key into the first one so the move is predictable
-    let mut merged: Vec<((String, Kind), Vec<String>)> = Vec::new();
-    for (k, names) in blocks {
-        if let Some((_, existing)) = merged.iter_mut().find(|(bk, _)| *bk == k) {
-            existing.extend(names);
-        } else {
-            merged.push((k, names));
-        }
-    }
-    let Some(pos) = merged.iter().position(|(k, _)| k == which) else { return };
+    let Some(pos) = blocks.iter().position(|(key, _)| *key == kind) else { return };
     let target = pos as i32 + dir;
-    if target < 0 || target >= merged.len() as i32 {
+    if !(0..blocks.len() as i32).contains(&target) {
         return;
     }
-    merged.swap(pos, target as usize);
-    *list = merged.into_iter().flat_map(|(_, names)| names).collect();
+    blocks.swap(pos, target as usize);
+    *list = blocks.into_iter().flat_map(|(_, names)| names).collect();
+}
+
+#[cfg(test)]
+mod widget_list_tests {
+    use super::*;
+
+    #[test]
+    fn only_exact_catalog_names_build_widgets() {
+        let names = ["host/net", "net", "missing", "/disk", "disk"].map(String::from);
+        let kinds: Vec<_> = build(&names).iter().map(|w| w.kind()).collect();
+        assert_eq!(kinds, [Kind::Net, Kind::Disk]);
+        assert!(!is_chart("host/cpu_line"));
+    }
+
+    #[test]
+    fn toggling_and_moving_keep_modules_together() {
+        let mut names = vec!["cpu_line".to_string(), "net".to_string()];
+        toggle_widget(&mut names, "disk");
+        toggle_widget(&mut names, "net_chart");
+        assert_eq!(names, ["cpu_line", "disk", "net", "net_chart"]);
+        move_module(&mut names, Kind::Net, -1);
+        assert_eq!(names, ["cpu_line", "net", "net_chart", "disk"]);
+        toggle_widget(&mut names, "net");
+        assert_eq!(names, ["cpu_line", "net_chart", "disk"]);
+    }
 }
 
 pub trait Widget {
     fn kind(&self) -> Kind;
     fn width(&self, c: &mut Canvas, t: &Theme, m: &MetricsData) -> i32;
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData);
-    /// remote machine key this widget shows; None for the local machine
-    fn source(&self) -> Option<&str> {
-        None
-    }
-}
-
-/// A widget of a remote machine: the same drawing, a different data source (picked by the caller).
-struct Remote {
-    key: String,
-    inner: Box<dyn Widget>,
-}
-
-impl Widget for Remote {
-    fn kind(&self) -> Kind {
-        self.inner.kind()
-    }
-    fn width(&self, c: &mut Canvas, t: &Theme, m: &MetricsData) -> i32 {
-        self.inner.width(c, t, m)
-    }
-    fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
-        self.inner.draw(c, x, y, t, m)
-    }
-    fn source(&self) -> Option<&str> {
-        Some(&self.key)
-    }
 }
 
 pub fn build(names: &[String]) -> Vec<Box<dyn Widget>> {
     let mut out: Vec<Box<dyn Widget>> = Vec::new();
     for n in names {
-        let (src, base) = split_name(n);
-        if !src.is_empty() {
-            // "pi4/cpu_line": build the plain widget, wrap it with its machine
-            if let Some(w) = build(&[base.to_string()]).pop() {
-                out.push(Box::new(Remote { key: src.to_string(), inner: w }));
-            }
-            continue;
-        }
         match n.as_str() {
             "cpu_bars" => out.push(Box::new(CpuBars)),
             "cpu_line" => out.push(Box::new(Line(Kind::Cpu))),
@@ -407,7 +318,7 @@ pub fn build(names: &[String]) -> Vec<Box<dyn Widget>> {
             "net" => out.push(Box::new(Speed(Kind::Net))),
             "net_chart" => out.push(Box::new(DualChart(Kind::Net))),
             "battery" => out.push(Box::new(BatteryWidget)),
-            other => crate::log!("unknown widget '{other}' in config"),
+            _ => continue,
         }
     }
     out
@@ -416,23 +327,18 @@ pub fn build(names: &[String]) -> Vec<Box<dyn Widget>> {
 // ---------------------------------------------------------------- label column
 
 const LABEL_DIP: f32 = 6.0;
-/// Longest vertical label: a machine's label can have this many characters.
-pub const LABEL_MAX: usize = 4;
-
 pub fn label_width(t: &Theme) -> i32 {
     if t.labels { t.s(LABEL_DIP) + t.s(2.0) } else { 0 }
 }
 
-/// Up to `LABEL_MAX` letters stacked vertically in a narrow column.
+/// Stack the module abbreviation vertically.
 fn draw_label(c: &mut Canvas, x: i32, y: i32, t: &Theme, label: &str) {
     if !t.labels {
         return;
     }
-    let chars: Vec<char> = label.chars().take(LABEL_MAX).collect();
-    // four letters share the column height: a touch smaller so they do not touch
-    let f = t.font_fixed(if chars.len() > 3 { 6.0 } else { 6.5 }, FW_SEMIBOLD);
-    let slot = t.inner_h as f32 / chars.len().max(1) as f32;
-    for (i, ch) in chars.iter().enumerate() {
+    let f = t.font_fixed(6.5, FW_SEMIBOLD);
+    let slot = t.inner_h as f32 / label.chars().count().max(1) as f32;
+    for (i, ch) in label.chars().enumerate() {
         let s = ch.to_string();
         let (w, h) = c.measure_text(&s, f);
         let cx = x + (t.s(LABEL_DIP) - w) / 2;
@@ -507,7 +413,7 @@ impl Widget for CpuBars {
     }
 
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
-        draw_label(c, x, y, t, &t.label(Kind::Cpu));
+        draw_label(c, x, y, t, short_label(Kind::Cpu));
         let x = x + label_width(t);
         let n = m.cpu_cores.len().max(1);
         let (bw, gap, pad) = bar_geometry(t, n);
@@ -551,7 +457,7 @@ impl Widget for Line {
     }
 
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
-        draw_label(c, x, y, t, &t.label(self.0));
+        draw_label(c, x, y, t, short_label(self.0));
         let x = x + label_width(t);
         let w = t.s(t.chart_w);
         c.stroke_round_rect(x, y, w, t.inner_h, t.stroke());
@@ -577,26 +483,26 @@ impl Widget for Mini {
         self.0
     }
     fn width(&self, c: &mut Canvas, t: &Theme, m: &MetricsData) -> i32 {
-        let label = t.label(self.0);
+        let label = short_label(self.0);
         let v = value(self.0, m);
-        let lw = c.measure_text(&label, t.font(7.0, FW_NORMAL)).0;
+        let lw = c.measure_text(label, t.font(7.0, FW_NORMAL)).0;
         let vw = c.measure_text(&pct_text(v), t.font(10.0, FW_SEMIBOLD)).0;
         let reserve = c.measure_text("100%", t.font(10.0, FW_SEMIBOLD)).0;
         lw.max(vw).max(reserve)
     }
 
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
-        let label = t.label(self.0);
+        let label = short_label(self.0);
         let v = value(self.0, m);
         let w = self.width(c, t, m);
         let lf = t.font(7.0, FW_NORMAL);
         let vf = t.font(10.0, FW_SEMIBOLD);
-        let (lw, lh) = c.measure_text(&label, lf);
+        let (lw, lh) = c.measure_text(label, lf);
         let text = pct_text(v);
         let (vw, vh) = c.measure_text(&text, vf);
         let total = lh + vh - t.s(2.0);
         let top = y + (t.inner_h - total) / 2;
-        c.draw_text(&label, x + (w - lw) / 2, top, lf, t.caption());
+        c.draw_text(label, x + (w - lw) / 2, top, lf, t.caption());
         let col = match v {
             Some(v) => t.value_color(self.0, v),
             None => t.dim,
@@ -605,7 +511,7 @@ impl Widget for Mini {
     }
 }
 
-// ---------------------------------------------------------------- Speed (two rows with dots)
+// ---------------------------------------------------------------- Speed (two labelled rows)
 
 pub struct Speed(pub Kind);
 
@@ -624,12 +530,17 @@ fn pair_colors(k: Kind, t: &Theme) -> (Color, Color) {
     }
 }
 
-fn pair_now(k: Kind, m: &MetricsData, t: &Theme) -> [(f64, Color); 2] {
-    let (a, b) = pair_colors(k, t);
-    match k {
-        Kind::Disk => [(m.disk_read, a), (m.disk_write, b)],
-        Kind::Net if t.net_upload_first => [(m.net_tx, b), (m.net_rx, a)],
-        _ => [(m.net_rx, a), (m.net_tx, b)],
+type SpeedRow = (f64, Color, &'static str);
+
+fn pair_now(k: Kind, m: &MetricsData, t: &Theme) -> [SpeedRow; 2] {
+    if k == Kind::Disk {
+        let (read, write) = pair_colors(k, t);
+        [(m.disk_read, read, "R"), (m.disk_write, write, "W")]
+    } else {
+        let (down, up) = pair_colors(k, t);
+        let upload = (m.net_tx, up, "↑");
+        let download = (m.net_rx, down, "↓");
+        if t.net_upload_first { [upload, download] } else { [download, upload] }
     }
 }
 
@@ -654,19 +565,22 @@ fn pair_history(k: Kind, m: &MetricsData, t: &Theme) -> (Vec<f32>, Vec<f32>, Col
 }
 
 #[cfg(test)]
+pub(crate) fn test_theme(mode: ColorMode) -> Theme {
+    Theme {
+        text: crate::canvas::WHITE, dim: Color::rgb(128, 128, 128), accent: BLUE, outline: None,
+        light: false, scale: 1.0, inner_h: 24, labels: true, font_scale: 1.0,
+        split_pe: true, chart_w: 34.0, bar_w: 3.0, modes: [mode; MODULE_COUNT],
+        net_rx: true, net_tx: true, net_bits: false, net_upload_first: true, temp_f: false,
+        animate: false, battery_hours: 6, style: crate::style::Style::Windows,
+        battery_view: BatteryView::Horizontal,
+    }
+}
+
+#[cfg(test)]
 mod speed_order_tests {
     use super::*;
+    use super::test_theme as theme;
     use crate::canvas::WHITE;
-
-    fn theme(mode: ColorMode) -> Theme {
-        Theme {
-            text: WHITE, dim: Color::rgb(128, 128, 128), accent: BLUE, outline: None,
-            light: false, scale: 1.0, inner_h: 24, labels: true, font_scale: 1.0,
-            split_pe: true, chart_w: 34.0, bar_w: 3.0, modes: [mode; MODULE_COUNT], label: None,
-            net_rx: true, net_tx: true, net_bits: false, net_upload_first: false, temp_f: false, animate: false, battery_hours: 6, style: crate::style::Style::Windows,
-            battery_view: BatteryView::Horizontal,
-        }
-    }
 
     #[test]
     fn battery_views() {
@@ -678,7 +592,7 @@ mod speed_order_tests {
     }
 
     #[test]
-    fn network_order_keeps_values_with_their_direction_colours() {
+    fn network_order_keeps_values_with_their_arrows_and_colours() {
         let m = MetricsData { net_rx: 8192.0, net_tx: 4096.0, ..Default::default() };
         let fixed = Color::rgb(64, 192, 128);
         for (mode, down, up) in [
@@ -688,25 +602,92 @@ mod speed_order_tests {
             (ColorMode::Fixed(fixed), fixed, UP),
         ] {
             let mut t = theme(mode);
-            assert_eq!(pair_now(Kind::Net, &m, &t), [(8192.0, down), (4096.0, up)]);
-            t.net_upload_first = true;
-            assert_eq!(pair_now(Kind::Net, &m, &t), [(4096.0, up), (8192.0, down)]);
+            assert_eq!(pair_now(Kind::Net, &m, &t), [(4096.0, up, "↑"), (8192.0, down, "↓")]);
+            t.net_upload_first = false;
+            assert_eq!(pair_now(Kind::Net, &m, &t), [(8192.0, down, "↓"), (4096.0, up, "↑")]);
         }
     }
 
     #[test]
-    fn upload_first_leaves_disks_and_network_chart_series_unchanged() {
+    fn disk_rows_and_network_chart_keep_their_series_colours() {
         let mut m = MetricsData { disk_read: 16384.0, disk_write: 2048.0, ..Default::default() };
         m.net_history.push_back((8192.0, 4096.0));
         let mut t = theme(ColorMode::Accent);
-        let history = pair_history(Kind::Net, &m, &t);
-        t.net_upload_first = true;
-        assert_eq!(pair_now(Kind::Disk, &m, &t), [(16384.0, READ), (2048.0, WRITE)]);
-        assert_eq!(pair_history(Kind::Net, &m, &t), history);
+        for upload_first in [true, false] {
+            t.net_upload_first = upload_first;
+            assert_eq!(pair_now(Kind::Disk, &m, &t), [(16384.0, READ, "R"), (2048.0, WRITE, "W")]);
+            let (rx, tx, down, up, _) = pair_history(Kind::Net, &m, &t);
+            assert_eq!(rx, [8192.0]);
+            assert_eq!(tx, [4096.0]);
+            assert_eq!((down, up), (DOWN, UP));
+        }
+    }
+
+    #[test]
+    fn markers_stay_visible_at_idle_without_module_labels() {
+        let mut c = Canvas::new();
+        let mut t = theme(ColorMode::Mono);
+        t.labels = false;
+        let m = MetricsData::default();
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            t.scale = scale;
+            t.inner_h = t.s(26.0);
+            for size in [0.85, 1.0, 1.15, 1.3] {
+                t.font_scale = size;
+                for kind in [Kind::Net, Kind::Disk] {
+                    let widget = Speed(kind);
+                    let w = widget.width(&mut c, &t, &m);
+                    c.resize(w, t.inner_h);
+                    c.clear();
+                    widget.draw(&mut c, 0, 0, &t, &m);
+                    let mw = Speed::marker_width(&mut c, t.font(8.5, FW_NORMAL), &pair_now(kind, &m, &t));
+                    for y in [0, t.inner_h / 2] {
+                        assert!(c.copy_region(0, y, mw, t.inner_h / 2).iter().any(|&p| p != 0));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Render sample data without opening a second instance on the desktop.
+    #[test]
+    #[ignore]
+    fn speed_preview() {
+        let mut c = Canvas::new();
+        c.resize(480, 192);
+        let m = MetricsData {
+            net_rx: 12.5 * 1048576.0, net_tx: 256.0 * 1024.0,
+            disk_read: 128.0 * 1048576.0, disk_write: 1.5 * 1048576.0, ..Default::default()
+        };
+        let mut t = theme(ColorMode::Accent);
+        t.scale = 2.0;
+        t.inner_h = t.s(26.0);
+        t.font_scale = 1.3;
+        for i in 0..2 {
+            let y = i * 96;
+            if i == 1 {
+                t.light = true;
+                t.text = Color::rgb(27, 27, 27);
+                c.fill_rect(0, y, c.w, 96, Color::rgb(243, 243, 243));
+            }
+            let mut x = t.s(8.0);
+            for (kind, title) in [(Kind::Net, "上传 / 下载"), (Kind::Disk, "读取 / 写入")] {
+                c.draw_text(title, x, y + 6, t.font_fixed(10.0, FW_NORMAL), t.text);
+                Speed(kind).draw(&mut c, x, y + 36, &t, &m);
+                x += 240;
+            }
+        }
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/previews");
+        std::fs::create_dir_all(&out).unwrap();
+        c.save_bmp(&out.join("speed.bmp"), Color::rgb(36, 36, 36)).unwrap();
     }
 }
 
 impl Speed {
+    fn marker_width(c: &mut Canvas, f: FontSpec, rows: &[SpeedRow; 2]) -> i32 {
+        c.measure_text(rows[0].2, f).0.max(c.measure_text(rows[1].2, f).0)
+    }
+
     fn format_rate(&self, v: f64, t: &Theme) -> String {
         if self.0 == Kind::Net { format_net_rate(v, t.net_bits) } else { format_bytes_rate(v) }
     }
@@ -723,25 +704,27 @@ impl Widget for Speed {
         } else {
             c.measure_text(&format!("88.8 {}{}", crate::util::unit("mb"), crate::util::unit("per_s")), f).0
         };
-        let cur = pair_now(self.0, m, t).iter().map(|(v, _)| c.measure_text(&self.format_rate(*v, t), f).0).max().unwrap_or(0);
-        label_width(t) + t.s(4.0) + t.s(3.0) + reserve.max(cur)
+        let rows = pair_now(self.0, m, t);
+        let cur = rows.iter().map(|(v, _, _)| c.measure_text(&self.format_rate(*v, t), f).0).max().unwrap_or(0);
+        label_width(t) + Self::marker_width(c, f, &rows) + t.s(2.0) + reserve.max(cur)
     }
 
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
-        draw_label(c, x, y, t, &t.label(self.0));
+        draw_label(c, x, y, t, short_label(self.0));
         let x = x + label_width(t);
         let f = t.font(8.5, FW_NORMAL);
         let rows = pair_now(self.0, m, t);
         let row_h = t.inner_h as f32 / 2.0;
-        let dot_r = t.s(4.0) as f32 / 2.0;
-        let text_x = x + t.s(4.0) + t.s(3.0);
-        for (i, (v, col)) in rows.iter().enumerate() {
+        let marker_w = Self::marker_width(c, f, &rows);
+        let text_x = x + marker_w + t.s(2.0);
+        for (i, (v, col, marker)) in rows.into_iter().enumerate() {
             let cy = y as f32 + row_h * i as f32 + row_h / 2.0;
-            let active = *v > 1024.0;
-            c.fill_circle(x as f32 + dot_r, cy, dot_r, if active { *col } else { t.dim.alpha(0.35) });
-            let s = self.format_rate(*v, t);
+            let top = |h: i32| (cy - h as f32 / 2.0).round() as i32;
+            let (mw, mh) = c.measure_text(marker, f);
+            c.draw_text(marker, x + (marker_w - mw) / 2, top(mh), f, if v > 1024.0 { col } else { t.dim });
+            let s = self.format_rate(v, t);
             let (_, th) = c.measure_text(&s, f);
-            c.draw_text(&s, text_x, (cy - th as f32 / 2.0).round() as i32, f, t.text);
+            c.draw_text(&s, text_x, top(th), f, t.text);
         }
     }
 }
@@ -795,7 +778,7 @@ impl Widget for DualChart {
     }
 
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
-        draw_label(c, x, y, t, &t.label(self.0));
+        draw_label(c, x, y, t, short_label(self.0));
         let x = x + label_width(t);
         let w = t.s(t.chart_w);
         c.stroke_round_rect(x, y, w, t.inner_h, t.stroke());
@@ -853,13 +836,6 @@ fn battery_fill(b: &crate::metrics::battery::Battery, t: &Theme) -> Color {
     }
 }
 
-/// Where the digits sit in a text cell `cell_h` high (Segoe UI: the cell is 1.33 em; the
-/// digits stand from 0.38 em to 1.08 em): (offset of their top, their height).
-fn digit_ink(cell_h: i32) -> (i32, i32) {
-    let em = cell_h as f32 / 1.33;
-    ((em * 0.38).round() as i32, (em * 0.70).round() as i32)
-}
-
 /// A battery lying down at (bx, by), its nub on the right, filled from the left.
 fn battery_h(c: &mut Canvas, t: &Theme, bx: i32, by: i32, bw: i32, bh: i32, level: f32, fill: Color) {
     c.stroke_round_rect(bx, by, bw, bh, t.caption());
@@ -911,8 +887,8 @@ impl Widget for BatteryWidget {
                 // the battery over the percentage, the pair centred in the row by what is seen
                 // of the digits (the text cell has room above and below them)
                 let f = t.font(8.0, FW_NORMAL);
-                let (tw, th) = c.measure_text(&text, f);
-                let (ink_top, ink_h) = digit_ink(th);
+                let tw = c.measure_text(&text, f).0;
+                let (ink_top, ink_h) = c.ink_bounds_y(&text, f);
                 let (bw, bh) = (t.s(20.0), t.s(8.0));
                 let gap = t.s(3.0);
                 let top = y + (t.inner_h - bh - gap - ink_h) / 2;
@@ -925,8 +901,8 @@ impl Widget for BatteryWidget {
             }
             BatteryView::VerticalPct => {
                 let f = t.font(8.0, FW_NORMAL);
-                let (tw, th) = c.measure_text(&text, f);
-                let (ink_top, ink_h) = digit_ink(th);
+                let tw = c.measure_text(&text, f).0;
+                let (ink_top, ink_h) = c.ink_bounds_y(&text, f);
                 let gap = t.s(3.0);
                 let (bw, bh) = (t.s(9.0), (t.inner_h - ink_h - gap).max(t.s(8.0)));
                 let top = y + (t.inner_h - bh - gap - ink_h) / 2;

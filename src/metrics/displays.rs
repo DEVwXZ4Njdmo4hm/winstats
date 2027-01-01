@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
 use windows::core::GUID;
 use windows::Win32::Devices::Display::*;
-use windows::Win32::Foundation::{HANDLE, HWND};
+use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Graphics::Gdi::*;
 
 /// One built-in panel with an active display path.
@@ -54,10 +54,12 @@ const PBT_POWERSETTINGCHANGE: u32 = 0x8013;
 static CONSOLE: AtomicU8 = AtomicU8::new(1);
 
 unsafe extern "system" fn on_display_state(_ctx: *const std::ffi::c_void, kind: u32, setting: *const std::ffi::c_void) -> u32 {
+    use windows::Win32::System::Power::POWERBROADCAST_SETTING;
     if kind == PBT_POWERSETTINGCHANGE && !setting.is_null() {
-        let s = &*(setting as *const windows::Win32::System::Power::POWERBROADCAST_SETTING);
+        // Windows supplies this structure for the duration of a power-setting callback.
+        let s = unsafe { &*setting.cast::<POWERBROADCAST_SETTING>() };
         if s.PowerSetting == GUID_CONSOLE_DISPLAY_STATE && s.DataLength >= 1 {
-            CONSOLE.store(*s.Data.as_ptr(), Ordering::Relaxed);
+            CONSOLE.store(s.Data[0], Ordering::Relaxed);
         }
     }
     0
@@ -70,11 +72,13 @@ fn watch_console() {
     ONCE.get_or_init(|| unsafe {
         use windows::Win32::System::Power::{PowerSettingRegisterNotification, DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS};
         use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_CALLBACK;
-        // lives as long as the process
-        let params = Box::leak(Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(on_display_state), Context: std::ptr::null_mut() }));
+        // Only a successful process-wide subscription needs to keep the callback parameters.
+        let mut params = Box::new(DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS { Callback: Some(on_display_state), Context: std::ptr::null_mut() });
         let mut handle = std::ptr::null_mut();
-        let r = PowerSettingRegisterNotification(&GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_CALLBACK, HANDLE(params as *mut _ as *mut _), &mut handle);
-        if r.0 != 0 {
+        let r = PowerSettingRegisterNotification(&GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_CALLBACK, HANDLE((&raw mut *params).cast()), &mut handle);
+        if r.0 == 0 {
+            Box::leak(params);
+        } else {
             crate::log!("displays: console state notification failed: {}", r.0);
         }
     });
@@ -98,7 +102,7 @@ fn brightness(on_ac: bool) -> Option<u32> {
         } else {
             PowerReadDCValueIndex(None, Some(scheme), Some(&VIDEO), Some(&LEVEL), &mut v) == 0
         };
-        let _ = windows::Win32::Foundation::LocalFree(windows::Win32::Foundation::HLOCAL(scheme as *mut _));
+        let _ = LocalFree(Some(HLOCAL(scheme.cast())));
         (ok && v <= 100).then_some(v)
     }
 }
@@ -112,9 +116,9 @@ fn wide_str(w: &[u16]) -> String {
 
 /// "\\?\DISPLAY#ABC1234#4&1a2b3c4&0&UID12345#{...}" -> "ABC1234#UID12345"
 pub fn panel_id(device_path: &str) -> String {
-    let parts: Vec<&str> = device_path.split('#').collect();
-    let code = parts.get(1).cloned().unwrap_or("");
-    let uid = parts.get(2).and_then(|s| s.split('&').find(|p| p.starts_with("UID"))).unwrap_or("");
+    let mut parts = device_path.split('#');
+    let code = parts.nth(1).unwrap_or_default();
+    let uid = parts.next().and_then(|s| s.split('&').find(|p| p.starts_with("UID"))).unwrap_or_default();
     if uid.is_empty() {
         code.to_string()
     } else {
@@ -181,30 +185,30 @@ fn picture_level(rect: (i32, i32, i32, i32)) -> Option<f32> {
     const W: i32 = 32;
     const H: i32 = 20;
     unsafe {
-        let screen = GetDC(HWND::default());
+        let screen = GetDC(None);
         if screen.is_invalid() {
             return None;
         }
-        let mem = CreateCompatibleDC(screen);
+        let mem = CreateCompatibleDC(Some(screen));
         let bmi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: W, biHeight: -H, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() }, ..Default::default() };
         let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let dib = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
+        let dib = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0);
         let mut out = None;
         if let Ok(dib) = dib {
-            let old = SelectObject(mem, dib);
+            let old = SelectObject(mem, dib.into());
             SetStretchBltMode(mem, HALFTONE);
             let _ = SetBrushOrgEx(mem, 0, 0, None);
-            if StretchBlt(mem, 0, 0, W, H, screen, x, y, w, h, SRCCOPY).as_bool() && !bits.is_null() {
+            if StretchBlt(mem, 0, 0, W, H, Some(screen), x, y, w, h, SRCCOPY).as_bool() && !bits.is_null() {
                 let px = std::slice::from_raw_parts(bits as *const u32, (W * H) as usize);
                 let lin = |v: u32| (v as f32 / 255.0).powf(2.2);
                 let sum: f32 = px.iter().map(|p| 0.2126 * lin((p >> 16) & 0xFF) + 0.7152 * lin((p >> 8) & 0xFF) + 0.0722 * lin(p & 0xFF)).sum();
                 out = Some(sum / px.len() as f32);
             }
             SelectObject(mem, old);
-            let _ = DeleteObject(dib);
+            let _ = DeleteObject(dib.into());
         }
         let _ = DeleteDC(mem);
-        ReleaseDC(HWND::default(), screen);
+        ReleaseDC(None, screen);
         out
     }
 }

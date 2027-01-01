@@ -2,25 +2,25 @@
 //! SetParent(our_hwnd, Shell_TrayWnd), then keep it positioned next to the notification area.
 
 use crate::util::{pcwstr, wide};
-use std::cell::Cell;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomation2, TreeScope_Descendants, UIA_ClassNamePropertyId,
 };
-use windows::core::{BSTR, Interface, VARIANT};
+use windows::core::Interface;
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayDevicesW, GetMonitorInfoW, MapWindowPoints, MonitorFromWindow, DISPLAY_DEVICEW, DISPLAY_DEVICE_ACTIVE,
     MONITORINFOEXW, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 
 pub struct Taskbar {
-    /// true: the strip is a top-level always-on-top window over the taskbar (Windows 7);
-    /// false: it is a layered child of Shell_TrayWnd (Windows 8 and later)
+    /// Floating strips stay above the taskbar. Embedded strips are layered children of Shell_TrayWnd.
     pub floating: bool,
     pub tray: HWND,
     pub notify: Option<HWND>,
@@ -32,7 +32,7 @@ pub struct Taskbar {
 
 fn find_child(parent: HWND, class: &str) -> Option<HWND> {
     let c = wide(class);
-    unsafe { FindWindowExW(parent, None, pcwstr(&c), PCWSTR::null()).ok() }
+    unsafe { FindWindowExW(Some(parent), None, pcwstr(&c), PCWSTR::null()).ok() }
 }
 
 #[derive(Clone)]
@@ -63,7 +63,7 @@ fn describe_display(tray: HWND) -> Option<DisplayTaskbar> {
             if !EnumDisplayDevicesW(PCWSTR(info.szDevice.as_ptr()), index, &mut device, EDD_GET_DEVICE_INTERFACE_NAME).as_bool() {
                 break;
             }
-            if device.StateFlags & DISPLAY_DEVICE_ACTIVE != 0 {
+            if device.StateFlags.contains(DISPLAY_DEVICE_ACTIVE) {
                 monitor = device;
                 break;
             }
@@ -85,15 +85,13 @@ fn describe_display(tray: HWND) -> Option<DisplayTaskbar> {
 }
 
 fn primary() -> Option<HWND> {
-    let cls = wide("Shell_TrayWnd");
-    unsafe { FindWindowExW(None, None, pcwstr(&cls), PCWSTR::null()).ok() }
+    unsafe { FindWindowExW(None, None, w!("Shell_TrayWnd"), PCWSTR::null()).ok() }
 }
 
 fn secondary_taskbars() -> impl Iterator<Item = HWND> {
-    let cls = wide("Shell_SecondaryTrayWnd");
     let mut previous = None;
     std::iter::from_fn(move || {
-        let tray = unsafe { FindWindowExW(None, previous.as_ref(), pcwstr(&cls), PCWSTR::null()).ok()? };
+        let tray = unsafe { FindWindowExW(None, previous, w!("Shell_SecondaryTrayWnd"), PCWSTR::null()).ok()? };
         previous = Some(tray);
         Some(tray)
     })
@@ -104,10 +102,10 @@ pub fn displays() -> Vec<DisplayTaskbar> {
 }
 
 pub fn target(monitor: &str) -> Option<HWND> {
-    if !monitor.is_empty() {
-        if let Some(display) = displays().into_iter().find(|display| display.id == monitor) {
-            return Some(display.tray);
-        }
+    if !monitor.is_empty()
+        && let Some(display) = displays().into_iter().find(|display| display.id == monitor)
+    {
+        return Some(display.tray);
     }
     primary()
 }
@@ -116,8 +114,8 @@ pub fn target(monitor: &str) -> Option<HWND> {
 /// cannot stall the strip's drawing or menu. Dropping the taskbar stops polling.
 struct SecondaryClock {
     _stop: Sender<()>,
-    updates: Receiver<Option<ClockBounds>>,
-    bounds: Cell<Option<ClockBounds>>,
+    // A vertical or hidden strip may never read the clock. Only the newest sample matters.
+    bounds: Arc<Mutex<Option<ClockBounds>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -137,23 +135,26 @@ fn window_rect(window: HWND) -> Option<RECT> {
 impl SecondaryClock {
     fn start(tray: HWND) -> Self {
         let (stop, stopped) = mpsc::channel();
-        let (send, updates) = mpsc::channel();
+        let bounds = Arc::new(Mutex::new(None));
+        let latest = Arc::clone(&bounds);
         let handle = tray.0 as isize;
-        std::thread::spawn(move || unsafe {
-            if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+        std::thread::spawn(move || {
+            if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
                 return;
             }
-            let _ = observe_clock(HWND(handle as _), &send, &stopped);
-            CoUninitialize();
+            // SAFETY: this worker owns the MTA initialization. All UI Automation
+            // interfaces are dropped when observe_clock returns, including on error.
+            unsafe {
+                let _ = observe_clock(HWND(handle as _), &latest, &stopped);
+                CoUninitialize();
+            }
         });
-        Self { _stop: stop, updates, bounds: Cell::new(None) }
+        Self { _stop: stop, bounds }
     }
 
     fn left(&self, tray: HWND, client: RECT) -> Option<i32> {
-        if let Some(bounds) = self.updates.try_iter().last() {
-            self.bounds.set(bounds);
-        }
-        let sample = self.bounds.get()?;
+        // Copy under the lock, then let the worker publish while we validate the sample.
+        let sample = (*self.bounds.lock().unwrap())?;
         let current = window_rect(tray)?;
         if sample.measured.elapsed() > Duration::from_secs(5)
             || current != sample.tray
@@ -166,41 +167,52 @@ impl SecondaryClock {
             POINT { x: bounds.left, y: bounds.top },
             POINT { x: bounds.right, y: bounds.bottom },
         ];
-        unsafe { MapWindowPoints(None, tray, &mut points) };
+        unsafe { MapWindowPoints(None, Some(tray), &mut points) };
         let [start, end] = points;
         (start.x > client.left && end.x <= client.right && end.x > start.x
             && end.y > client.top && start.y < client.bottom).then_some(start.x)
     }
 }
 
-unsafe fn observe_clock(tray: HWND, send: &Sender<Option<ClockBounds>>, stopped: &Receiver<()>) -> windows::core::Result<()> {
-    let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-    if let Ok(timeout) = automation.cast::<IUIAutomation2>() {
-        let _ = timeout.SetConnectionTimeout(500);
-        let _ = timeout.SetTransactionTimeout(500);
-    }
+/// # Safety
+/// The calling thread must keep its COM apartment initialized for the entire call.
+unsafe fn observe_clock(tray: HWND, latest: &Mutex<Option<ClockBounds>>, stopped: &Receiver<()>) -> windows::core::Result<()> {
     // The secondary Win11 clock shares an AutomationId with the notification
     // bell. Its class distinguishes it without matching localized time text.
-    let class = VARIANT::from(BSTR::from("SystemTray.OmniButtonLeft"));
-    let condition = automation.CreatePropertyCondition(UIA_ClassNamePropertyId, &class)?;
+    let class = VARIANT::from("SystemTray.OmniButtonLeft");
+    // SAFETY: COM is initialized by the caller and the class value lives through
+    // creation of the condition. Both interfaces stay on this worker.
+    let (automation, condition) = unsafe {
+        let automation: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+        if let Ok(timeout) = automation.cast::<IUIAutomation2>() {
+            let _ = timeout.SetConnectionTimeout(500);
+            let _ = timeout.SetTransactionTimeout(500);
+        }
+        let condition = automation.CreatePropertyCondition(UIA_ClassNamePropertyId, &class)?;
+        (automation, condition)
+    };
     loop {
         let bounds = (|| -> windows::core::Result<Option<ClockBounds>> {
             let Some(initial_tray) = window_rect(tray) else { return Ok(None) };
             let dpi = crate::util::dpi_for_window(tray);
-            let root = automation.ElementFromHandle(tray)?;
-            let clock = root.FindFirst(TreeScope_Descendants, &condition)?;
-            if clock.CurrentIsOffscreen()?.as_bool() {
-                return Ok(None);
-            }
-            let clock = clock.CurrentBoundingRectangle()?;
+            // SAFETY: query the live COM interfaces on their creating thread.
+            // An Explorer restart can invalidate the window, so propagate failures.
+            let clock = unsafe {
+                let root = automation.ElementFromHandle(tray)?;
+                let clock = root.FindFirst(TreeScope_Descendants, &condition)?;
+                if clock.CurrentIsOffscreen()?.as_bool() {
+                    return Ok(None);
+                }
+                clock.CurrentBoundingRectangle()?
+            };
             if window_rect(tray) != Some(initial_tray) || crate::util::dpi_for_window(tray) != dpi {
                 return Ok(None);
             }
             Ok(Some(ClockBounds { clock, tray: initial_tray, dpi, measured: Instant::now() }))
         })().ok().flatten();
-        if send.send(bounds).is_err()
-            || stopped.recv_timeout(Duration::from_secs(2)) != Err(mpsc::RecvTimeoutError::Timeout)
-        {
+        *latest.lock().unwrap() = bounds;
+        // Dropping the taskbar disconnects the channel and wakes the worker immediately.
+        if stopped.recv_timeout(Duration::from_secs(2)) != Err(mpsc::RecvTimeoutError::Timeout) {
             return Ok(());
         }
     }
@@ -223,7 +235,7 @@ pub fn child_rect(parent: HWND, child: HWND) -> Option<RECT> {
         let mut rc = RECT::default();
         GetWindowRect(child, &mut rc).ok()?;
         let mut pts = [POINT { x: rc.left, y: rc.top }, POINT { x: rc.right, y: rc.bottom }];
-        MapWindowPoints(None, parent, &mut pts);
+        MapWindowPoints(None, Some(parent), &mut pts);
         Some(RECT { left: pts[0].x, top: pts[0].y, right: pts[1].x, bottom: pts[1].y })
     }
 }
@@ -248,7 +260,7 @@ fn strip_start(start: i32, end: i32, anchor: Option<i32>, len: i32, leading: boo
 
 impl Taskbar {
     pub fn alive(&self) -> bool {
-        unsafe { IsWindow(self.tray).as_bool() }
+        unsafe { IsWindow(Some(self.tray)).as_bool() }
     }
 
     /// DPI of the taskbar's monitor (Windows 10+), else the session-wide DPI from the screen DC.
@@ -259,7 +271,7 @@ impl Taskbar {
         use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, LOGPIXELSX, ReleaseDC};
         unsafe {
             let hdc = GetDC(None);
-            let d = GetDeviceCaps(hdc, LOGPIXELSX);
+            let d = GetDeviceCaps(Some(hdc), LOGPIXELSX);
             ReleaseDC(None, hdc);
             if d <= 0 { 96 } else { d as u32 }
         }
@@ -306,17 +318,15 @@ impl Taskbar {
         false
     }
 
-    /// Reparent `hwnd` (created as a layered popup) into the taskbar. In floating mode
-    /// (Windows 7 cannot host a layered child) the window stays top-level and `place` keeps it
-    /// over the taskbar; a WinEvent hook in main.rs re-raises it when Explorer lifts the taskbar.
+    /// Reparent `hwnd` into the taskbar. In floating mode the window stays top-level.
+    /// A WinEvent hook in main.rs raises it again when Explorer raises the taskbar.
     pub fn attach(&self, hwnd: HWND) -> bool {
         if self.floating {
             return true;
         }
         unsafe {
-            // `as _`: isize on 64-bit, i32 on 32-bit where the crate maps this to SetWindowLongW
-            SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS).0 as _);
-            match SetParent(hwnd, self.tray) {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS).0 as isize);
+            match SetParent(hwnd, Some(self.tray)) {
                 Ok(_) => true,
                 Err(e) => {
                     crate::log!("SetParent failed: {e}");
@@ -382,7 +392,7 @@ impl Taskbar {
             } else {
                 HWND_TOP
             };
-            let _ = SetWindowPos(hwnd, order, point.x, point.y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let _ = SetWindowPos(hwnd, Some(order), point.x, point.y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
         Some(RECT { left: x, top: y, right: x + width, bottom: y + height })
     }
@@ -400,6 +410,22 @@ impl Taskbar {
 #[cfg(test)]
 mod tests {
     use super::strip_start;
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with a taskbar"]
+    fn live_clock_shutdown() {
+        let tray = super::primary().expect("no taskbar available");
+        let clock = super::SecondaryClock::start(tray);
+        let bounds = std::sync::Arc::downgrade(&clock.bounds);
+        drop(clock);
+        // Only the worker can still own the snapshot. It must release it even if
+        // the taskbar was detached during the first UI Automation query.
+        let start = std::time::Instant::now();
+        while bounds.strong_count() != 0 {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "clock worker is still running");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 
     #[test]
     #[ignore = "requires an interactive Windows desktop with taskbars"]

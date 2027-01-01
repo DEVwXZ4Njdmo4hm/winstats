@@ -1,10 +1,7 @@
 """Generate assets/winstats.ico: a blue panel with white load bars, drawn after the Windows 11 app icon
 guidelines (the large sizes match assets/winstats.svg, the small ones have their own simpler layouts).
-Pure Python, no dependencies. Every size Windows asks for at 100% to 400% scaling, bars on whole pixels.
-
-With --iconset DIR it writes the PNGs of a macOS iconset instead (16 to 1024 px, the square on
-Apple's icon grid), for `iconutil -c icns DIR` to turn into the agent app's icon."""
-import math, struct, os, sys, zlib
+Pure Python, no dependencies. Every size Windows asks for at 100% to 400% scaling, bars on whole pixels."""
+import math, struct, os, zlib
 
 SIZES = [16, 20, 24, 30, 32, 36, 40, 48, 60, 64, 72, 80, 96, 128, 256]
 PANEL = ((0x34, 0x92, 0xEE), (0x15, 0x60, 0xD4))  # gradient, light from the top left
@@ -50,17 +47,16 @@ def bar_grid(panel, n, bw, gap):
     return min(fits)[1:]
 
 
-def render(size, panel=None, radius=None):
+def render(size):
     """rows top-down, each pixel (r, g, b, a) straight (not premultiplied)"""
-    if panel is None:
-        panel = PANELS.get(size) or round(size * 42 / 48)
+    panel = PANELS.get(size) or round(size * 42 / 48)
     panel -= (size - panel) % 2  # same margin on both sides
     off = (size - panel) // 2
     base, levels, bw, gap, top, bottom, br, pr = next((l for l in LAYOUTS if panel >= l[0] * 0.9), LAYOUTS[-1])
     k = panel / base
     bw, gap = bar_grid(panel, len(levels), bw * k, gap * k)
     top, bottom, br = off + round(top * k), off + round(bottom * k), br * k
-    pr = panel * radius if radius else pr * k
+    pr *= k
     full = bottom - top
     x0 = off + (panel - bw * len(levels) - gap * (len(levels) - 1)) // 2
     bars = [(x0 + i * (bw + gap), round(full * v)) for i, v in enumerate(levels)]
@@ -121,20 +117,7 @@ def png(size, rows):
     return sig + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 9)) + chunk(b"IEND", b"")
 
 
-def iconset(dir):
-    os.makedirs(dir, exist_ok=True)
-    for base in (16, 32, 128, 256, 512):
-        for scale in (1, 2):
-            sz = base * scale
-            name = f"icon_{base}x{base}{'@2x' if scale == 2 else ''}.png"
-            open(os.path.join(dir, name), "wb").write(png(sz, render(sz, round(sz * 824 / 1024), 0.22)))
-    print("wrote", dir)
-
-
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--iconset":
-        iconset(sys.argv[2])
-        return
     images = []
     for sz in SIZES:
         rows = render(sz)

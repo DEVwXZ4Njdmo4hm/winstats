@@ -2,7 +2,7 @@
 
 ## Architecture (as found)
 
-- **Stack:** pure Rust (toolchain pinned to 1.77), `windows` 0.58 bindings, no UI framework.
+- **Stack:** Rust 2024 Edition, toolchain 1.101.0, `windows` 0.101.0 bindings, no UI framework.
   Everything is drawn by a small software rasteriser (`src/canvas.rs`: premultiplied BGRA,
   antialiased primitives, GDI-rendered text) and presented through `UpdateLayeredWindow` or a
   DWM-backed window.
@@ -32,7 +32,7 @@ The existing renderer, backdrop and popup system were extended, not replaced.
 | Battery and consumption charts in their own resizable window | `src/popup_chart.rs` |
 | Shared popup components (segmented buttons) | `src/popup_cards.rs` |
 | Popup styles | `src/style.rs` |
-| Canvas: ribbons with travelling pulses, dashed curves, area charts, region save/restore, Segoe UI Variable | `src/canvas.rs` |
+| Canvas: ribbons with travelling pulses, dashed curves, area charts, region save/restore, RobotoMono Nerd Font and HarmonyOS Sans SC | `src/canvas.rs` |
 | Partial-redraw animation timer (only the band rectangle is redrawn) | `src/popup.rs`, `src/main.rs` |
 | Config: `animations`, `animation_mode`, `style`, `battery_history_hours` | `src/config.rs` |
 | Strings: `[power]` section and new `[menu]` entries | `locales/*.toml` |
@@ -58,7 +58,8 @@ The existing renderer, backdrop and popup system were extended, not replaced.
   glides over 0.6 s. The finished window under the bands is kept; a frame copies it back and
   draws the bands straight into it. The cost per frame is logged every 5 s as `anim:`.
 - Per-process sampling runs only for the popups that list processes, so the once-a-second
-  refresh does not stall the flow animation. Rendered texts are cached per (text, font).
+  refresh does not stall the flow animation. Text layouts share their rendered glyph masks.
+  The cache holds up to 4,000 text and font combinations per UI thread.
 
 ## The battery popup
 
@@ -136,13 +137,13 @@ written before this column existed are kept as `power_log.v1.csv`.
 ## Build
 
 ```
-rustup (any) — rust-toolchain.toml installs 1.77 automatically
-Visual Studio 2022 Build Tools, "Desktop development with C++" workload
-cargo build --release          # target\release\winstats.exe, portable, static CRT
-cargo test                      # unit tests
-cargo test live_probe -- --ignored --nocapture        # dump this machine's battery/EMI data
-cargo test battery_previews -- --ignored              # render popup previews to target\previews
-cargo test style_previews -- --ignored                # the battery and CPU popups in every style
+rustup with the project toolchain (Rust 1.101.0 on Windows x64)
+Visual Studio Build Tools, "Desktop development with C++" workload
+cargo build --release --locked                           # target\release\winstats.exe, static CRT
+cargo test --release --locked                            # unit tests
+cargo test --release --locked live_probe -- --ignored --nocapture
+cargo test --release --locked battery_previews -- --ignored
+cargo test --release --locked style_previews -- --ignored
 ```
 
 ## Not yet done

@@ -9,8 +9,8 @@
 //! Windows 10 2004, where there is simply no accelerator to show.
 
 use windows::Win32::Foundation::LUID;
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::core::{s, w};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::core::w;
 
 /// What the device says it is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -135,11 +135,12 @@ struct Kmt {
 impl Kmt {
     fn load() -> Option<Self> {
         unsafe {
-            let gdi = LoadLibraryW(w!("gdi32.dll")).ok()?;
+            // Borrow the renderer's process-lifetime GDI module.
+            let gdi = GetModuleHandleW(w!("gdi32.dll")).ok()?;
             Some(Self {
-                enumerate: std::mem::transmute(GetProcAddress(gdi, s!("D3DKMTEnumAdapters3"))?),
-                query: std::mem::transmute(GetProcAddress(gdi, s!("D3DKMTQueryAdapterInfo"))?),
-                close: std::mem::transmute(GetProcAddress(gdi, s!("D3DKMTCloseAdapter"))?),
+                enumerate: super::driver_symbol(gdi, c"D3DKMTEnumAdapters3")?,
+                query: super::driver_symbol(gdi, c"D3DKMTQueryAdapterInfo")?,
+                close: super::driver_symbol(gdi, c"D3DKMTCloseAdapter")?,
             })
         }
     }

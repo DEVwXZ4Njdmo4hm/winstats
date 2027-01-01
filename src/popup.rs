@@ -1,7 +1,7 @@
 //! Click popup: a top-level layered window anchored to the clicked widget
 //! showing details for that module. Content is drawn with the same Canvas as the strip.
 
-use crate::canvas::{Canvas, Color, FW_NORMAL, FW_SEMIBOLD, FontSpec, GREEN, ORANGE, RED, YELLOW};
+use crate::canvas::{Canvas, Color, FW_NORMAL, FW_SEMIBOLD, FontSpec, RED, YELLOW};
 use crate::metrics::MetricsData;
 use std::collections::VecDeque;
 use crate::util::{format_bytes, format_bytes_rate, format_net_rate, pcwstr, unit, wide};
@@ -48,10 +48,6 @@ const COPY_FLASH_SECS: f32 = 0.8;
 /// frames of a held chart catching up after the mouse left it
 pub const CHART_TIMER: usize = 8;
 const CATCH_UP_SECS: f32 = 0.5;
-/// timer id of the caret blink while a text field is being edited
-pub const EDIT_TIMER: usize = 9;
-/// caret blink half-period
-const CARET_MS: u128 = 530;
 
 /// The history charts as they were when the mouse came onto one: they stand still under the
 /// mouse (the rows keep updating), and when it leaves they scroll the skipped samples in.
@@ -154,14 +150,6 @@ pub enum Action {
     ScreenOff(bool, u32),
     /// a chart that shows a cursor at the mouse: redrawn on every mouse move over it
     Track,
-    /// open a text field in the network popup: 0 / 1 = ping targets, 2 = custom DNS servers
-    EditPingHost(u8),
-    /// focus field n of the open edit (two-field DNS editor)
-    EditFocus(u8),
-    /// switch DNS: -1 = automatic, 0.. = metrics::dns::PRESETS
-    Dns(i8),
-    /// apply the saved custom DNS servers (opens the editor when there are none)
-    DnsCustom,
 }
 
 /// A clickable row rectangle, in content coords.
@@ -356,8 +344,6 @@ pub struct Popup {
     /// index of the strip widget the popup belongs to: a click on it closes the popup, a click
     /// on another widget of the same module just hands the popup over
     widget: Option<usize>,
-    /// remote machine key the popup shows; None = local
-    pub source: Option<String>,
     pub visible: bool,
     pub hidden_at: Option<Instant>,
     anchor: RECT,
@@ -401,64 +387,7 @@ pub struct Popup {
     render_stats: (u32, f64),
     /// window position of the last render (layered windows are presented there)
     win_pos: (i32, i32),
-    /// the ping target or DNS servers being edited in place (network popup)
-    pub edit: Option<PingEdit>,
 }
-
-/// A text edit open in the network popup: one field for a ping target, two (preferred and
-/// alternate server) for custom DNS.
-pub struct PingEdit {
-    /// what is edited: 0 / 1 = ping targets, 2 = custom DNS servers
-    pub slot: u8,
-    pub fields: Vec<crate::textfield::TextField>,
-    /// the field with the keyboard
-    pub focus: usize,
-    /// the last Enter was refused: shown in red until the next key
-    pub error: bool,
-    /// last key: the caret shows steadily for a moment after typing
-    pub since: Instant,
-}
-
-impl PingEdit {
-    /// the field with the keyboard
-    pub fn field(&mut self) -> &mut crate::textfield::TextField {
-        &mut self.fields[self.focus]
-    }
-
-    /// the fields' texts, trimmed, empty ones left out
-    pub fn texts(&self) -> Vec<String> {
-        self.fields.iter().map(|f| f.text.trim().to_string()).filter(|s| !s.is_empty()).collect()
-    }
-
-    /// Move the keyboard to field `i`.
-    pub fn focus_on(&mut self, i: usize) {
-        if i < self.fields.len() && i != self.focus {
-            self.fields[self.focus].all = false;
-            self.focus = i;
-            let f = &mut self.fields[i];
-            f.caret = f.text.chars().count();
-        }
-    }
-}
-
-/// What the drawing code needs of one field.
-#[derive(Clone)]
-struct FieldView {
-    text: String,
-    before: String,
-    all: bool,
-}
-
-/// What the drawing code needs of the open edit.
-#[derive(Clone)]
-struct EditView {
-    slot: u8,
-    fields: Vec<FieldView>,
-    focus: usize,
-    error: bool,
-    caret_on: bool,
-}
-
 
 /// The popup window with the background for `opacity`; returns it with the mode in use and the
 /// native mode, which drops to Layered when DWM refuses every backdrop.
@@ -471,7 +400,7 @@ fn create_window(hinstance: HINSTANCE, class: &str, native: crate::backdrop::Mod
     // DWM gives a backdrop only to framed windows; the frame itself is cut away in WM_NCCALCSIZE
     let style = if want == Mode::Layered { WS_POPUP } else { WS_POPUP | WS_THICKFRAME };
     let hwnd = unsafe {
-        CreateWindowExW(layered | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, pcwstr(&cls), pcwstr(&title), style, 0, 0, 10, 10, None, None, hinstance, None).ok()?
+        CreateWindowExW(layered | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, pcwstr(&cls), pcwstr(&title), style, 0, 0, 10, 10, None, None, Some(hinstance), None).ok()?
     };
     if want == Mode::Layered || apply(hwnd, want, false, opacity) {
         return Some((hwnd, want, native));
@@ -489,6 +418,14 @@ fn create_window(hinstance: HINSTANCE, class: &str, native: crate::backdrop::Mod
 }
 
 impl Popup {
+    pub fn apply_settings(&mut self, cfg: &crate::config::Config) {
+        self.opacity = crate::backdrop::Opacity::from_config(&cfg.popup_opacity);
+        self.proc_filter = (cfg.proc_show_system, cfg.proc_show_user);
+        self.mem_bar = cfg.mem_breakdown_bar;
+        self.gpu_by_vram = cfg.gpu_procs_by_vram;
+        self.expanded = cfg.popup_more.iter().filter(|key| key.starts_with("more:")).cloned().collect();
+    }
+
     pub fn new(hinstance: HINSTANCE, class: &str, opacity: crate::backdrop::Opacity) -> Option<Self> {
         let (hwnd, backdrop, native) = create_window(hinstance, class, crate::backdrop::mode(), opacity)?;
         let shadow = unsafe {
@@ -504,7 +441,7 @@ impl Popup {
                 10,
                 None,
                 None,
-                hinstance,
+                Some(hinstance),
                 None,
             )
             .unwrap_or_default()
@@ -524,7 +461,6 @@ impl Popup {
             icons: Default::default(),
             kind: None,
             widget: None,
-            source: None,
             hover: None,
             pie: None,
             tips: Vec::new(),
@@ -567,16 +503,15 @@ impl Popup {
             anim_stats: (0, 0.0, 0.0, Instant::now()),
             render_stats: (0, 0.0),
             win_pos: (0, 0),
-            edit: None,
         })
     }
 
     /// Called from the strip's click handler. `anchor` and `tray` are screen rects.
-    pub fn toggle(&mut self, kind: Kind, source: Option<String>, widget: usize, anchor: RECT, tray: RECT) -> bool {
+    pub fn toggle(&mut self, kind: Kind, widget: usize, anchor: RECT, tray: RECT) -> bool {
         let just_hidden = self.hidden_at.map(|t| t.elapsed().as_millis() < 300).unwrap_or(false);
         // "open" also covers the popup the click itself just deactivated (and so hid)
         let open = self.visible || (!self.visible && just_hidden);
-        let same = self.kind == Some(kind) && self.source == source;
+        let same = self.kind == Some(kind);
         if open && same && self.widget == Some(widget) {
             if self.visible {
                 self.hide("toggle");
@@ -595,7 +530,6 @@ impl Popup {
         }
         self.kind = Some(kind);
         self.widget = Some(widget);
-        self.source = source;
         self.scroll = 0;
         self.anchor = anchor;
         self.tray = tray;
@@ -621,7 +555,7 @@ impl Popup {
     fn end_hold(&mut self) {
         if self.hold.take().is_some() {
             unsafe {
-                let _ = KillTimer(self.hwnd, CHART_TIMER);
+                let _ = KillTimer(Some(self.hwnd), CHART_TIMER);
             }
         }
     }
@@ -632,7 +566,7 @@ impl Popup {
             if h.release.is_none() {
                 h.release = Some((Instant::now(), 0));
                 unsafe {
-                    SetTimer(self.hwnd, CHART_TIMER, 15, None);
+                    SetTimer(Some(self.hwnd), CHART_TIMER, 15, None);
                 }
             }
         }
@@ -642,7 +576,7 @@ impl Popup {
     pub fn flash_copied(&mut self, text: &str) {
         self.copied = Some((text.to_string(), Instant::now()));
         unsafe {
-            SetTimer(self.hwnd, COPY_TIMER, 30, None);
+            SetTimer(Some(self.hwnd), COPY_TIMER, 30, None);
         }
     }
 
@@ -653,7 +587,7 @@ impl Popup {
         if p >= 1.0 {
             self.copied = None;
             unsafe {
-                let _ = KillTimer(self.hwnd, COPY_TIMER);
+                let _ = KillTimer(Some(self.hwnd), COPY_TIMER);
             }
             return None;
         }
@@ -677,11 +611,6 @@ impl Popup {
     }
 
     /// Open or close an expandable block.
-    /// An expandable block is open ("dns": the DNS list of the network popup).
-    pub fn is_expanded(&self, key: &str) -> bool {
-        self.expanded.contains(key)
-    }
-
     pub fn toggle_expand(&mut self, key: String) {
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
@@ -777,7 +706,6 @@ impl Popup {
             self.visible = false;
             self.hidden_at = Some(Instant::now());
             self.stop_anim();
-            self.end_edit();
             self.press = None;
             self.end_hold();
         }
@@ -1012,14 +940,6 @@ impl Popup {
             let work = mi.rcWork.bottom - mi.rcWork.top;
             if work > 0 { work - t.s(8.0) * 2 - pad * 2 } else { i32::MAX }
         };
-        let ping_edit = self.edit.as_ref().map(|e| EditView {
-            slot: e.slot,
-            fields: e.fields.iter().map(|f| FieldView { text: f.text.clone(), before: f.before_caret().to_string(), all: f.all }).collect(),
-            focus: e.focus,
-            error: e.error,
-            // steady right after a key, then blinking
-            caret_on: (e.since.elapsed().as_millis() / CARET_MS) % 2 == 0,
-        });
         let mut canvas_h = t.s(900.0);
         let mut max_rows: Option<usize> = None;
         let mut attempt = 0;
@@ -1027,7 +947,7 @@ impl Popup {
             attempt += 1;
             self.content.resize(w - pad * 2, canvas_h);
             self.content.clear();
-            let mut ui = Ui { c: &mut self.content, t, w: w - pad * 2, y: 0, hover: self.hover, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut self.icons, indent: 0, locks: &mut self.locks, frozen: &mut self.frozen, expanded: &self.expanded, proc_filter: self.proc_filter, mem_bar: self.mem_bar, gpu_by_vram: self.gpu_by_vram, mouse: self.mouse, copied: copied.clone(), anim: None, anim_bg: Vec::new(), phase, max_rows, ping_edit: ping_edit.clone(), flipped: &self.rows_flipped, fold_open: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (m.sample_age(1, 0), if m.sample_ms > 0.0 { m.sample_ms / 1000.0 } else { 1.0 }), fold: Vec::new(), order: &self.row_order, drag: self.press.as_ref().filter(|p| p.dragging).map(|p| (p.key.clone(), p.cy)), frows: Vec::new() };
+            let mut ui = Ui { c: &mut self.content, t, w: w - pad * 2, y: 0, hover: self.hover, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut self.icons, indent: 0, locks: &mut self.locks, frozen: &mut self.frozen, expanded: &self.expanded, proc_filter: self.proc_filter, mem_bar: self.mem_bar, gpu_by_vram: self.gpu_by_vram, mouse: self.mouse, copied: copied.clone(), anim: None, anim_bg: Vec::new(), phase, max_rows, flipped: &self.rows_flipped, fold_open: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (m.sample_age(1, 0), if m.sample_ms > 0.0 { m.sample_ms / 1000.0 } else { 1.0 }), fold: Vec::new(), order: &self.row_order, drag: self.press.as_ref().filter(|p| p.dragging).map(|p| (p.key.clone(), p.cy)), frows: Vec::new() };
             match kind {
                 Kind::Cpu => draw_cpu(&mut ui, m),
                 Kind::Mem => draw_mem(&mut ui, m),
@@ -1169,15 +1089,15 @@ impl Popup {
             let flags = if first { SWP_SHOWWINDOW } else { SWP_SHOWWINDOW | SWP_NOACTIVATE };
             let (x, y) = (x - sh, y - sh);
             self.win_pos = (x, y);
-            let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, w + sh * 2, h + sh * 2, flags);
+            let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w + sh * 2, h + sh * 2, flags);
             if layered {
                 if let Err(e) = self.canvas.present_at(self.hwnd, x, y) {
                     crate::log!("popup UpdateLayeredWindow failed: {e}");
                 }
             } else {
-                let hdc = GetDC(self.hwnd);
+                let hdc = GetDC(Some(self.hwnd));
                 self.canvas.paint_dc(hdc);
-                ReleaseDC(self.hwnd, hdc);
+                ReleaseDC(Some(self.hwnd), hdc);
                 // the Windows 11 transient backdrop brings the faint flyout shadow of its own;
                 // the Windows 10 accent policy does not, so a faint one goes into the layered
                 // window underneath
@@ -1187,7 +1107,7 @@ impl Popup {
                     self.shadow_canvas.resize(w + halo * 2, h + halo * 2);
                     self.shadow_canvas.clear();
                     self.shadow_canvas.fill_shadow(halo, halo, w, h, r, blur as f32, sh_dy, shadow);
-                    let _ = SetWindowPos(self.shadow, self.hwnd, x - halo, y - halo, w + halo * 2, h + halo * 2, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    let _ = SetWindowPos(self.shadow, Some(self.hwnd), x - halo, y - halo, w + halo * 2, h + halo * 2, SWP_NOACTIVATE | SWP_SHOWWINDOW);
                     if let Err(e) = self.shadow_canvas.present_at(self.shadow, x - halo, y - halo) {
                         crate::log!("shadow UpdateLayeredWindow failed: {e}");
                     }
@@ -1204,45 +1124,10 @@ impl Popup {
         if want && !self.anim_running {
             self.anim_running = true;
             unsafe {
-                SetTimer(self.hwnd, ANIM_TIMER, ANIM_FRAME_MS, None);
+                SetTimer(Some(self.hwnd), ANIM_TIMER, ANIM_FRAME_MS, None);
             }
         } else if !want {
             self.stop_anim();
-        }
-    }
-
-    /// Turn a block into text fields holding `texts` (the first one focused, all selected).
-    pub fn start_edit(&mut self, slot: u8, texts: &[String], max_len: usize) {
-        let fields = texts
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let mut f = crate::textfield::TextField::new(t, max_len);
-                f.all = i == 0 && f.all;
-                f
-            })
-            .collect();
-        self.edit = Some(PingEdit { slot, fields, focus: 0, error: false, since: Instant::now() });
-        self.relayout();
-        unsafe {
-            SetTimer(self.hwnd, EDIT_TIMER, CARET_MS as u32, None);
-        }
-    }
-
-    pub fn end_edit(&mut self) {
-        if self.edit.take().is_some() {
-            self.relayout();
-            unsafe {
-                let _ = KillTimer(self.hwnd, EDIT_TIMER);
-            }
-        }
-    }
-
-    /// Note a key on the field: the caret shows, a refusal is forgotten.
-    pub fn edit_touched(&mut self) {
-        if let Some(e) = self.edit.as_mut() {
-            e.since = Instant::now();
-            e.error = false;
         }
     }
 
@@ -1255,7 +1140,7 @@ impl Popup {
         if self.anim_running {
             self.anim_running = false;
             unsafe {
-                let _ = KillTimer(self.hwnd, ANIM_TIMER);
+                let _ = KillTimer(Some(self.hwnd), ANIM_TIMER);
             }
         }
     }
@@ -1286,9 +1171,9 @@ impl Popup {
             if self.native == crate::backdrop::Mode::Layered {
                 let _ = self.canvas.present_region(self.hwnd, self.win_pos.0, self.win_pos.1, cx, cy, a.w, a.h);
             } else {
-                let hdc = GetDC(self.hwnd);
+                let hdc = GetDC(Some(self.hwnd));
                 self.canvas.paint_dc_region(hdc, cx, cy, a.w, a.h);
-                ReleaseDC(self.hwnd, hdc);
+                ReleaseDC(Some(self.hwnd), hdc);
             }
         }
         // frame cost, logged every 5 s while animating
@@ -1340,8 +1225,6 @@ struct Ui<'a> {
     phase: f32,
     /// process rows that fit on the screen; None = as configured
     max_rows: Option<usize>,
-    /// the ping target or DNS field, while it is being edited
-    ping_edit: Option<EditView>,
     /// rows of the "More" folds moved from their default place
     flipped: &'a std::collections::HashSet<String>,
     /// the "More" fold of the popup being drawn is open: every `frow` shows, a click on a label
@@ -1432,20 +1315,8 @@ impl Ui<'_> {
         self.space(9.0);
     }
 
-    /// Process section header: the title, and for the local machine the SYS / USER filter
-    /// buttons on the right (filled when on).
-    fn proc_section(&mut self, name: &str, local: bool) {
-        self.proc_section_sorted(name, local, None);
-    }
-
-    /// Process section header: the title; with `by_vram` the GPU / VRAM order buttons after it
-    /// (the chosen one filled); for the local machine the SYS / USER filter buttons on the right.
-    fn proc_section_sorted(&mut self, name: &str, local: bool, by_vram: Option<bool>) {
-        if !local && by_vram.is_none() {
-            self.section(name);
-            self.space(4.0);
-            return;
-        }
+    /// Process filters on the right, and optional GPU / VRAM sorting next to the title.
+    fn proc_section(&mut self, name: &str, by_vram: Option<bool>) {
         self.space(8.0);
         let f = self.font(9.5, FW_SEMIBOLD);
         let (title_w, h) = self.c.draw_text(&name.to_uppercase(), 0, self.y, f, self.t.dim);
@@ -1472,14 +1343,12 @@ impl Ui<'_> {
             x += button(self, x, "GPU", !vram, Action::GpuSort(false)) + gap;
             button(self, x, "VRAM", vram, Action::GpuSort(true));
         }
-        if local {
-            let mut x = self.w;
-            for (label, on, system) in [("USER", self.proc_filter.1, false), ("SYS", self.proc_filter.0, true)] {
-                let bw = self.c.measure_text(label, fb).0 + pad_x * 2;
-                x -= bw;
-                button(self, x, label, on, Action::ProcFilter(system));
-                x -= gap;
-            }
+        let mut x = self.w;
+        for (label, on, system) in [("USER", self.proc_filter.1, false), ("SYS", self.proc_filter.0, true)] {
+            let bw = self.c.measure_text(label, fb).0 + pad_x * 2;
+            x -= bw;
+            button(self, x, label, on, Action::ProcFilter(system));
+            x -= gap;
         }
         self.y += h + self.t.s(8.0);
     }
@@ -2017,24 +1886,20 @@ impl Ui<'_> {
         self.pie = Some(geom);
     }
 
-    /// Process list; always takes the room of `n` rows so the popup height stays stable. Local
-    /// lists get the executable's icon in front of the name; a click pins the row and turns the
-    /// icon into a kill button (remote machines only send names).
-    fn processes(&mut self, list: &[crate::metrics::processes::ProcInfo], mode: ProcMode, n: usize, local: bool) {
+    /// Reserve room for `n` rows so the popup height stays stable. Clicking a process
+    /// pins its row and replaces the executable's icon with a kill button.
+    fn processes(&mut self, list: &[crate::metrics::processes::ProcInfo], mode: ProcMode, n: usize) {
         // fewer rows when the popup would not fit on the screen
         let n = self.max_rows.map_or(n, |m| n.min(m)).max(1);
         let text_h = self.c.measure_text("X", self.font(11.0, FW_NORMAL)).1;
-        let icon = if local { self.t.s(16.0) } else { 0 };
+        let icon = self.t.s(16.0);
         // at 100% scaling the text is barely taller than an icon, so keep some air between icons
         let gap = self.t.s(3.0).max(icon + self.t.s(7.0) - text_h);
         let row_h = text_h + gap;
         let inset = self.t.s(2.0);
-        if !local {
-            self.locks.clear();
-        }
         // while the mouse is over the list its rows stay where they are (values still update)
         let list_top = self.y - gap / 2;
-        let over_list = local && self.mouse.map_or(false, |(mx, my)| mx >= 0 && mx < self.w && my >= list_top && my < list_top + row_h * n as i32);
+        let over_list = self.mouse.map_or(false, |(mx, my)| mx >= 0 && mx < self.w && my >= list_top && my < list_top + row_h * n as i32);
         let shown: Vec<crate::metrics::processes::ProcInfo> = if over_list {
             let mut shown = self.frozen.clone().unwrap_or_else(|| list.to_vec());
             for p in shown.iter_mut() {
@@ -2050,10 +1915,8 @@ impl Ui<'_> {
         };
         let list = &shown[..];
         let pinned: Vec<u32> = self.locks.iter().map(|l| l.snap.pid).collect();
-        if local {
-            let alive: Vec<u32> = list.iter().map(|p| p.pid).chain(pinned.iter().cloned()).collect();
-            self.icons.retain_pids(&alive);
-        }
+        let alive: Vec<u32> = list.iter().map(|p| p.pid).chain(pinned.iter().cloned()).collect();
+        self.icons.retain_pids(&alive);
         if list.is_empty() && self.locks.is_empty() {
             let f = self.font(10.5, FW_NORMAL);
             let text = if mode == ProcMode::Io { t("popup.nothing_io") } else { t("popup.collecting") };
@@ -2082,32 +1945,29 @@ impl Ui<'_> {
             };
             let top = self.y - gap / 2;
             let locked = lock.is_some();
-            let hovered = local && self.mouse.map_or(false, |(mx, my)| mx >= 0 && mx < self.w && my >= top && my < top + row_h);
+            let hovered = self.mouse.map_or(false, |(mx, my)| mx >= 0 && mx < self.w && my >= top && my < top + row_h);
             if locked || hovered {
                 let bg = self.t.text.alpha(if locked { 0.10 } else { 0.05 });
                 self.c.fill_round_rect(0, top, self.w, row_h, self.t.s(3.0) as f32, bg);
             }
-            if icon > 0 {
-                let iy = self.y + (text_h - icon) / 2;
-                let box_w = inset * 2 + icon;
-                if locked && self.icons.can_kill(p.pid) {
-                    // kill button in place of the icon
-                    let over = self.mouse.map_or(false, |(mx, my)| mx >= 0 && mx < box_w && my >= iy && my < iy + icon);
-                    let col = if over { Color::rgb(0xE5, 0x48, 0x48) } else { self.t.text.alpha(0.75) };
-                    let (cx, cy) = ((inset + icon / 2) as f32, (iy + icon / 2) as f32);
-                    let r = icon as f32 * 0.24;
-                    let lw = (self.t.scale * 1.5).max(1.0);
-                    self.c.draw_line(cx - r, cy - r, cx + r, cy + r, lw, col);
-                    self.c.draw_line(cx - r, cy + r, cx + r, cy - r, lw, col);
-                    let f = self.font(9.5, FW_NORMAL);
-                    self.tips.push(Tip { ax: None, x: 0, y: iy, w: box_w, h: icon, font: f, text: t("popup.kill_process") });
-                    self.hits.push(Hit { x: 0, y: iy, w: box_w, h: icon, action: Action::KillProc(p.pid) });
-                } else if let Some(img) = self.icons.get(p.pid, icon) {
-                    let (w, h, px) = (img.w, img.h, img.px.clone());
-                    self.c.draw_image(&px, w, h, inset, iy, icon, icon);
-                }
-                self.indent = box_w + self.t.s(4.0);
+            let iy = self.y + (text_h - icon) / 2;
+            let box_w = inset * 2 + icon;
+            if locked && self.icons.can_kill(p.pid) {
+                // kill button in place of the icon
+                let over = self.mouse.map_or(false, |(mx, my)| mx >= 0 && mx < box_w && my >= iy && my < iy + icon);
+                let col = if over { Color::rgb(0xE5, 0x48, 0x48) } else { self.t.text.alpha(0.75) };
+                let (cx, cy) = ((inset + icon / 2) as f32, (iy + icon / 2) as f32);
+                let r = icon as f32 * 0.24;
+                let lw = (self.t.scale * 1.5).max(1.0);
+                self.c.draw_line(cx - r, cy - r, cx + r, cy + r, lw, col);
+                self.c.draw_line(cx - r, cy + r, cx + r, cy - r, lw, col);
+                let f = self.font(9.5, FW_NORMAL);
+                self.tips.push(Tip { ax: None, x: 0, y: iy, w: box_w, h: icon, font: f, text: t("popup.kill_process") });
+                self.hits.push(Hit { x: 0, y: iy, w: box_w, h: icon, action: Action::KillProc(p.pid) });
+            } else if let Some(img) = self.icons.get(p.pid, icon) {
+                self.c.draw_image(&img.px, img.w, img.h, inset, iy, icon, icon);
             }
+            self.indent = box_w + self.t.s(4.0);
             let value = match mode {
                 ProcMode::Cpu => format!("{:.1}%", p.cpu * 100.0),
                 ProcMode::Mem => format_bytes(p.mem),
@@ -2115,15 +1975,13 @@ impl Ui<'_> {
                 ProcMode::Gpu if p.vram > 0 => format!("{} · {}", pct(p.gpu), format_bytes(p.vram)),
                 ProcMode::Gpu => pct(p.gpu),
             };
-            // a 32-bit process on 64-bit Windows is marked; local only (agents do not report it)
-            let tag = if local && self.icons.is_32bit(p.pid) { Some(t("popup.bits32")) } else { None };
+            // Mark 32-bit processes on 64-bit Windows.
+            let tag = if self.icons.is_32bit(p.pid) { Some(t("popup.bits32")) } else { None };
             self.proc_row(&p.name, tag.as_deref(), &value);
             // proc_row steps by the text height alone; rows here are taller to fit the icons
             self.y = top + gap / 2 + row_h;
             self.indent = 0;
-            if local {
-                self.hits.push(Hit { x: 0, y: top, w: self.w, h: row_h, action: Action::LockProc(row, p) });
-            }
+            self.hits.push(Hit { x: 0, y: top, w: self.w, h: row_h, action: Action::LockProc(row, p) });
         }
         // the extra air between icon rows is not wanted below the last one
         self.y -= gap - self.t.s(3.0);
@@ -2164,8 +2022,7 @@ fn link_speed(bps: u64) -> String {
     }
 }
 
-/// A temperature in the configured unit. The sensors and the remote protocol always speak
-/// Celsius; the conversion happens here, at display time.
+/// Temperature sensors report Celsius. Convert to the configured unit for display.
 fn fmt_temp(c: f32, fahrenheit: bool) -> String {
     if fahrenheit {
         format!("{:.0} \u{00B0}F", c * 9.0 / 5.0 + 32.0)
@@ -2230,48 +2087,29 @@ fn with_clock(value: String, mhz: Option<u32>) -> String {
     }
 }
 
-/// Popup title: "<host> · CPU" for a remote machine, "CPU" locally.
-fn head(m: &MetricsData, key: &str) -> String {
-    if m.host.is_empty() {
-        t(key)
-    } else {
-        format!("{} · {}", m.host, t(key))
-    }
-}
-
-/// Subtitle with the offline mark for a machine that stopped answering.
-fn sub(m: &MetricsData, s: &str) -> String {
-    if !m.offline {
-        return s.to_string();
-    }
-    if s.is_empty() {
-        t("popup.offline")
-    } else {
-        format!("{s} · {}", t("popup.offline"))
-    }
-}
-
 fn draw_cpu(ui: &mut Ui, m: &MetricsData) {
     // the name on the left, the temperature (where known) on the right
     let temp = m.cpu_temp.map(|c| fmt_temp(c, ui.t.temp_f)).unwrap_or_default();
-    if m.cpu_socket_names.len() > 1 && !m.offline {
+    if m.cpu_socket_names.len() > 1 {
         // several physical processors: each one under the title with its own load
         let lines: Vec<(String, String, Color, Option<Action>)> = m
             .cpu_socket_names
             .iter()
             .enumerate()
             .map(|(p, name)| {
-                let loads: Vec<f32> = m.cpu_cores.iter().zip(&m.cpu_packages).filter(|(_, &k)| k as usize == p).map(|(v, _)| *v).collect();
-                let load = if loads.is_empty() { String::new() } else { pct(loads.iter().sum::<f32>() / loads.len() as f32) };
+                let (sum, count) = m.cpu_cores.iter().zip(&m.cpu_packages)
+                    .filter_map(|(&value, &package)| (package as usize == p).then_some(value))
+                    .fold((0.0, 0usize), |(sum, n), value| (sum + value, n + 1));
+                let load = if count == 0 { String::new() } else { pct(sum / count as f32) };
                 (name.clone(), load, ui.t.text, None)
             })
             .collect();
-        ui.title_list(&head(m, "popup.cpus"), &temp, &lines);
-    } else if m.offline || m.cpu_name.is_empty() {
-        ui.title_r(&head(m, "popup.cpu"), &sub(m, &m.cpu_name), &temp);
+        ui.title_list(&t("popup.cpus"), &temp, &lines);
+    } else if m.cpu_name.is_empty() {
+        ui.title_r(&t("popup.cpu"), &m.cpu_name, &temp);
     } else {
         // the model in full text colour with the temperature on its line, as the GPU popup does
-        ui.title_list(&head(m, "popup.cpu"), "", &[(m.cpu_name.clone(), temp, ui.t.text, None)]);
+        ui.title_list(&t("popup.cpu"), "", &[(m.cpu_name.clone(), temp, ui.t.text, None)]);
     }
     let hist: Vec<f32> = m.cpu_history.iter().cloned().collect();
     let cpu_color = ui.t.chart_color(Kind::Cpu, 0.0);
@@ -2302,25 +2140,6 @@ fn draw_cpu(ui: &mut Ui, m: &MetricsData) {
     }
     if x.processes > 0 {
         ui.frow("cpu.procs_threads", true, &t("popup.procs_threads"), &format!("{} / {}", grouped(x.processes as u64), grouped(x.threads as u64)), text);
-    }
-    if m.load_avg.len() == 3 {
-        ui.frow("cpu.load_avg", true, &t("popup.load_avg"), &format!("{:.2} / {:.2} / {:.2}", m.load_avg[0], m.load_avg[1], m.load_avg[2]), text);
-    }
-    // machine fans of an agent (single-board computers): "Fan  40% · 1490 RPM"
-    for (i, f) in m.fans.iter().enumerate() {
-        let label = if m.fans.len() > 1 { format!("{} {}", t("popup.fan"), i + 1) } else { t("popup.fan") };
-        let value = match (f.duty, f.rpm) {
-            (Some(d), Some(r)) => format!("{} · {r} {}", pct(d), unit("rpm")),
-            (Some(d), None) => pct(d),
-            (None, Some(r)) => format!("{r} {}", unit("rpm")),
-            _ => continue,
-        };
-        ui.frow("cpu.fan", true, &label, &value, text);
-    }
-    // what an agent's machine draws: "Power  12.4 W" (a Mac), "Power VDD_IN  7.2 W" (a Jetson)
-    for p in &m.power {
-        let label = if m.power.len() > 1 { format!("{} {}", t("popup.power"), p.id) } else { t("popup.power") };
-        ui.frow("cpu.power", true, &label, &format!("{:.1} {}", p.w, unit("w")), text);
     }
     ui.frow("cpu.idle", false, &t("popup.idle"), &pct((1.0 - m.cpu_total).max(0.0)), text);
     if x.processes > 0 {
@@ -2384,18 +2203,8 @@ fn draw_cpu(ui: &mut Ui, m: &MetricsData) {
     }
     let breaks = m.cpu_breaks();
     ui.cores(&m.cpu_cores, &m.cpu_classes, &breaks, &m.cpu_smt, &m.cpu_ids);
-    // a remote machine's system: "Ubuntu 24.04.3 LTS", the kernel, the architecture, the agent
-    let os = &m.os;
-    if !os.release.is_empty() || !os.kernel.is_empty() {
-        ui.section(&t("popup.os_section"));
-        for (key, v) in [("popup.os_release", &os.release), ("popup.kernel", &os.kernel), ("popup.arch", &os.arch), ("popup.agent", &os.agent)] {
-            if !v.is_empty() {
-                ui.row(&t(key), v);
-            }
-        }
-    }
-    ui.proc_section(&t("popup.top_processes"), m.host.is_empty());
-    ui.processes(&m.top_cpu, ProcMode::Cpu, m.top_n, m.host.is_empty());
+    ui.proc_section(&t("popup.top_processes"), None);
+    ui.processes(&m.top_cpu, ProcMode::Cpu, m.top_n);
 }
 
 fn draw_mem(ui: &mut Ui, m: &MetricsData) {
@@ -2407,7 +2216,7 @@ fn draw_mem(ui: &mut Ui, m: &MetricsData) {
     if let Some(n) = m.mem_channels {
         line.push_str(&format!(" · {}", tf("popup.channels", &[("n", &n.to_string())])));
     }
-    ui.title(&head(m, "popup.memory"), &sub(m, &line));
+    ui.title(&t("popup.memory"), &line);
     let hist: Vec<f32> = m.mem_history.iter().cloned().collect();
     let mem_color = ui.t.chart_color(Kind::Mem, 0.0);
     ui.chart(&hist, 70.0, mem_color);
@@ -2452,20 +2261,20 @@ fn draw_mem(ui: &mut Ui, m: &MetricsData) {
         }
         ui.row(&t("popup.file_cache"), &format_bytes(m.mem_cache));
     }
-    ui.proc_section(&t("popup.top_processes"), m.host.is_empty());
-    ui.processes(&m.top_mem, ProcMode::Mem, m.top_n, m.host.is_empty());
+    ui.proc_section(&t("popup.top_processes"), None);
+    ui.processes(&m.top_mem, ProcMode::Mem, m.top_n);
 }
 
 fn draw_gpu(ui: &mut Ui, m: &MetricsData) {
     let temp = m.gpu_perf.temp.map(|c| fmt_temp(c, ui.t.temp_f)).unwrap_or_default();
-    if m.gpu_adapters.is_empty() || m.offline {
-        ui.title_r(&head(m, "popup.gpu"), &sub(m, &m.gpu_name), &temp);
+    if m.gpu_adapters.is_empty() {
+        ui.title_r(&t("popup.gpu"), &m.gpu_name, &temp);
     } else {
         // every adapter under the title, the temperature on the right (the sensors are read for
         // the shown one only, an iGPU has none worth showing); the shown one is bright, a click
         // switches the popup and the widget to another
         let primary = m.gpu_primary.as_ref().map(|p| p.luid);
-        let several = m.gpu_adapters.len() > 1 && m.host.is_empty();
+        let several = m.gpu_adapters.len() > 1;
         let lines: Vec<(String, String, Color, Option<Action>)> = m
             .gpu_adapters
             .iter()
@@ -2483,7 +2292,7 @@ fn draw_gpu(ui: &mut Ui, m: &MetricsData) {
             })
             .collect();
         let key = if m.gpu_adapters.len() > 1 { "popup.gpus" } else { "popup.gpu" };
-        ui.title_list(&head(m, key), "", &lines);
+        ui.title_list(&t(key), "", &lines);
     }
     // the load filled, the video memory in use as a line over it in the memory colour
     let hist: Vec<f32> = m.gpu_history.iter().cloned().collect();
@@ -2493,7 +2302,7 @@ fn draw_gpu(ui: &mut Ui, m: &MetricsData) {
     let mem_color = ui.t.chart_color(Kind::Mem, 0.0);
     let vram_color = if mem_color == load_color { Color::rgb(0xFF, 0x95, 0x00) } else { mem_color };
     ui.chart_with_line(&hist, &vram, 70.0, load_color, vram_color);
-    // the video memory in bytes from the shown adapter's size (an agent sends its total)
+    // Convert video memory usage to bytes using the selected adapter's capacity.
     let vram_size = m.gpu_primary.as_ref().map(|a| a.dedicated).filter(|d| *d > 0).unwrap_or(m.vram_total);
     ui.probe(&[(&hist, load_color), (&vram, vram_color)], |at| {
         let mut parts = Vec::new();
@@ -2536,9 +2345,9 @@ fn draw_gpu(ui: &mut Ui, m: &MetricsData) {
     }
     // whatever the driver reports (D3DKMT perf data). Clocks and power keep their rows from the
     // start, with a dash until the first reading, so the popup does not grow under the pointer;
-    // a local reading keeps its last value until the next one (see Perf::or)
+    // keep the last value until the next reading (see Perf::or)
     let p = m.gpu_perf;
-    let fixed = m.host.is_empty() && !m.gpu_adapters.is_empty();
+    let fixed = !m.gpu_adapters.is_empty();
     const DASH: &str = "\u{2014}";
     match p.core_mhz {
         Some(mhz) => ui.frow("gpu.clock", true, &t("popup.clock"), &clock_now_max(mhz, p.core_max_mhz), text),
@@ -2601,7 +2410,6 @@ fn draw_gpu(ui: &mut Ui, m: &MetricsData) {
         ui.frow("gpu.mem_bandwidth", false, &t("popup.mem_bandwidth"), &format_bytes_rate(bw), text);
     }
     if let Some(a) = &m.gpu_primary {
-        // SoC GPUs of remote machines have no PCI ids
         if a.vendor_id != 0 {
             let vendor = a.vendor();
             let ids = format!("{:04X}:{:04X}", a.vendor_id, a.device_id);
@@ -2613,7 +2421,7 @@ fn draw_gpu(ui: &mut Ui, m: &MetricsData) {
     }
     ui.flush_fold();
     ui.more_toggle("more:gpu", more);
-    // DXGI usage is this process's own; the adapter counters above replace it locally
+    // Fall back to per-process DXGI data when the adapter counters are unavailable.
     if adapter_mem.is_empty() {
         if m.vram_budget > 0 {
             let frac = m.vram_used as f32 / m.vram_budget as f32;
@@ -2625,17 +2433,9 @@ fn draw_gpu(ui: &mut Ui, m: &MetricsData) {
             ui.row(&t("popup.dedicated"), &format_bytes(m.vram_total));
         }
     }
-    // per-process GPU use: where the GPU counters exist (Windows 10 1709+), or what an agent
-    // sends (Linux DRM fdinfo, NVML)
-    let local = m.host.is_empty();
-    if (local && m.gpu_available) || (!local && !m.top_gpu.is_empty()) {
-        // ordered by GPU load or by video memory (an agent sends its top by load: re-sorted here)
-        ui.proc_section_sorted(&t("popup.top_processes"), local, Some(ui.gpu_by_vram));
-        let mut list = m.top_gpu.clone();
-        if !local {
-            crate::metrics::processes::sort_gpu(&mut list, ui.gpu_by_vram);
-        }
-        ui.processes(&list, ProcMode::Gpu, m.top_n, local);
+    if m.gpu_available {
+        ui.proc_section(&t("popup.top_processes"), Some(ui.gpu_by_vram));
+        ui.processes(&m.top_gpu, ProcMode::Gpu, m.top_n);
     }
 }
 
@@ -2658,7 +2458,7 @@ fn draw_npu(ui: &mut Ui, m: &MetricsData) {
         })
         .collect();
     let key = if m.npus.iter().any(|a| a.kind == AccelKind::Compute) { "popup.accelerators" } else { "popup.npu" };
-    ui.title_list(&head(m, key), "", &lines);
+    ui.title_list(&t(key), "", &lines);
     let hist: Vec<f32> = m.npu_history.iter().cloned().collect();
     let mem: Vec<f32> = m.npu_mem_history.iter().cloned().collect();
     let load_color = ui.t.chart_color(Kind::Npu, 0.0);
@@ -2702,9 +2502,8 @@ fn draw_npu(ui: &mut Ui, m: &MetricsData) {
     }
     ui.flush_fold();
     ui.more_toggle("more:npu", more);
-    let local = m.host.is_empty();
-    ui.proc_section(&t("popup.top_processes"), local);
-    ui.processes(&m.top_npu, ProcMode::Gpu, m.top_n, local);
+    ui.proc_section(&t("popup.top_processes"), None);
+    ui.processes(&m.top_npu, ProcMode::Gpu, m.top_n);
 }
 
 /// A card's own video memory as its box says it: whole gigabytes ("16 GB" for the 15.8 GiB
@@ -2758,7 +2557,7 @@ fn draw_net(ui: &mut Ui, m: &MetricsData) {
     let line = if m.net_ip.is_empty() { m.net_iface.clone() } else { format!("{} · {}", m.net_iface, m.net_ip) };
     // link speed of the interface in the title, on the right
     let speed = m.net_ifaces.iter().find(|i| i.alias == m.net_iface).map(|i| i.speed).filter(|s| *s > 0).map(link_speed).unwrap_or_default();
-    ui.title_r(&head(m, "popup.network"), &sub(m, &line), &speed);
+    ui.title_r(&t("popup.network"), &line, &speed);
     // the Download / Upload rows switch their series in the chart on and off
     let (show_rx, show_tx) = (ui.t.net_rx, ui.t.net_tx);
     let bits = ui.t.net_bits;
@@ -2786,13 +2585,6 @@ fn draw_net(ui: &mut Ui, m: &MetricsData) {
     let start = ui.y;
     ui.row_lv(&up, &rate(m.net_tx), ui.on_off(ui.t.dim, show_tx), ui.on_off(UP, show_tx));
     ui.clickable(start, Action::ToggleNetSeries(false));
-    // remote machines send no ping readings and have no DNS to change from here
-    let local = m.host.is_empty();
-    ping_block(ui, 0, &m.net_ping_host, m.net_latency, m.net_jitter, local);
-    ping_block(ui, 1, &m.net_ping_host2, m.net_latency2, m.net_jitter2, local);
-    if local {
-        dns_block(ui, m);
-    }
     ui.section(&t("popup.since_start"));
     ui.row(&t("popup.received"), &format_bytes(m.net_total_rx));
     ui.row(&t("popup.sent"), &format_bytes(m.net_total_tx));
@@ -2800,7 +2592,7 @@ fn draw_net(ui: &mut Ui, m: &MetricsData) {
         ui.section(&t("popup.interfaces"));
         for i in &m.net_ifaces {
             let start = ui.y;
-            // hardware name (the Windows alias when an agent sends none)
+            // Fall back to the interface alias if the hardware name is unavailable.
             let name = if i.description.is_empty() { i.alias.clone() } else { i.description.clone() };
             let value = if i.up { format!("{} / {}", rate(i.rx_bps), rate(i.tx_bps)) } else { t("popup.disconnected") };
             let (lc, vc) = (ui.on_off(ui.t.text, i.enabled), ui.on_off(ui.t.text, i.enabled));
@@ -2829,267 +2621,6 @@ fn draw_net(ui: &mut Ui, m: &MetricsData) {
     }
 }
 
-/// One ping target (slot 0 or 1) while the popup is open: its readings, a clickable block that
-/// turns into a text field, or, without a target, the way to set one.
-fn ping_block(ui: &mut Ui, slot: u8, host: &str, latency: Option<f32>, jitter: Option<f32>, local: bool) {
-    if let Some(e) = ui.ping_edit.clone().filter(|e| local && e.slot == slot) {
-        ping_field(ui, &e);
-        return;
-    }
-    if !host.is_empty() {
-        // ICMP probe to the target while the popup is open
-        let ms = |v: Option<f32>| v.map(|v| format!("{v:.1} {}", unit("ms"))).unwrap_or_else(|| t("popup.na"));
-        let start = ui.y;
-        ui.section(&tf("popup.ping", &[("host", host)]));
-        ui.row(&t("popup.latency"), &ms(latency));
-        ui.row(&t("popup.jitter"), &ms(jitter));
-        if local {
-            // the whole block becomes a text field on a click
-            ui.clickable(start, Action::EditPingHost(slot));
-            ui.hover_tip(start, t("power.ping_tip"));
-        }
-    } else if local && slot == 0 {
-        // ping switched off: the block stays, so it can be switched on again from here
-        let start = ui.y;
-        ui.section(&t("power.ping_off_title"));
-        ui.row_lv(&t("power.ping_off"), "", ui.t.dim, ui.t.dim);
-        ui.clickable(start, Action::EditPingHost(slot));
-        ui.hover_tip(start, t("power.ping_tip"));
-    } else if local {
-        // no second target: one quiet line to add it
-        ui.space(4.0);
-        let start = ui.y;
-        let f = ui.font(10.0, FW_NORMAL);
-        let (_, h) = ui.c.draw_text(&t("power.ping_add"), 0, ui.y, f, ui.t.accent);
-        ui.y += h + ui.t.s(2.0);
-        ui.clickable(start, Action::EditPingHost(slot));
-    }
-}
-
-/// "1.1.1.1 · 1.0.0.1 (+2 IPv6)": the IPv4 servers, the IPv6 ones counted.
-fn dns_servers_text(servers: &[std::net::IpAddr]) -> String {
-    let v4: Vec<String> = servers.iter().filter(|s| s.is_ipv4()).map(|s| s.to_string()).collect();
-    let v6 = servers.iter().filter(|s| s.is_ipv6()).count();
-    let mut out = if v4.is_empty() { servers.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(" \u{00B7} ") } else { v4.join(" \u{00B7} ") };
-    if !v4.is_empty() && v6 > 0 {
-        out.push_str(&format!(" (+{v6} IPv6)"));
-    }
-    out
-}
-
-/// The response time of `ip` as a short label: measured ms (green for the fastest), "…" while
-/// it is still to come, "–" without an answer. None when it is not measured.
-fn dns_speed(m: &MetricsData, ip: Option<std::net::IpAddr>, dim: Color) -> Option<(String, Color)> {
-    let ip = ip?;
-    let fastest = m.dns_speed.iter().filter_map(|(_, ms)| *ms).fold(f32::INFINITY, f32::min);
-    match m.dns_speed.iter().find(|(s, _)| *s == ip) {
-        Some((_, Some(ms))) => {
-            let text = if *ms < 10.0 { format!("{ms:.1} {}", unit("ms")) } else { format!("{ms:.0} {}", unit("ms")) };
-            let done = !m.dns_speed_running && m.dns_intercepted != Some(true);
-            Some((text, if done && *ms <= fastest { GREEN } else { dim }))
-        }
-        Some((_, None)) => Some(("\u{2013}".into(), dim)),
-        None if m.dns_speed_running => Some(("\u{2026}".into(), dim)),
-        None => None,
-    }
-}
-
-/// One choice of the DNS list: a radio dot, the name, the response time, the servers dimmed on
-/// the right.
-fn dns_choice(ui: &mut Ui, chosen: bool, name: &str, detail: &str, speed: Option<(String, Color)>, action: Action) {
-    let f = ui.font(11.0, FW_NORMAL);
-    let fd = ui.font(9.5, FW_NORMAL);
-    let start = ui.y;
-    let h = ui.c.measure_text("Xg", f).1;
-    let r = ui.t.s(5.0) as f32;
-    let cy = ui.y as f32 + h as f32 / 2.0;
-    let cx = r + ui.t.s(1.0) as f32;
-    if chosen {
-        ui.c.fill_circle(cx, cy, r, ui.t.accent);
-        ui.c.fill_circle(cx, cy, r * 0.4, if ui.t.light { Color::rgb(255, 255, 255) } else { Color::rgb(0x20, 0x20, 0x20) });
-    } else {
-        ui.c.fill_circle(cx, cy, r, ui.t.dim.alpha(0.55));
-        ui.c.fill_circle(cx, cy, r - ui.t.s(1.2) as f32, if ui.t.light { Color::rgb(0xF6, 0xF6, 0xF6) } else { Color::rgb(0x26, 0x26, 0x26) });
-    }
-    let x = ui.t.s(18.0);
-    // the response time sits in a fixed column after the names; the servers take what is left
-    let nw = ui.c.measure_text(name, f).0;
-    let sx = x + ui.t.s(78.0).max(nw + ui.t.s(8.0));
-    let sw = ui.t.s(44.0);
-    let (dw, dh) = ui.c.measure_text(detail, fd);
-    let dw = dw.min(ui.w - sx - sw - ui.t.s(6.0)).max(0);
-    ui.clipped(name, x, ui.y, sx - x - ui.t.s(4.0), f, if chosen { ui.t.text } else { ui.t.text.alpha(0.85) });
-    if let Some((s, col)) = speed {
-        let fs = ui.font(9.5, if col == GREEN { FW_SEMIBOLD } else { FW_NORMAL });
-        let ssh = ui.c.measure_text(&s, fs).1;
-        ui.c.draw_text(&s, sx, ui.y + (h - ssh) / 2, fs, col);
-    }
-    ui.clipped(detail, ui.w - dw, ui.y + (h - dh) / 2, dw, fd, ui.t.dim);
-    ui.y += h + ui.t.s(5.0);
-    ui.clickable(start, action);
-}
-
-/// DNS of the active interface: what is set now; a click opens the list (Automatic, the
-/// presets, Custom). A change runs elevated (one UAC prompt).
-fn dns_block(ui: &mut Ui, m: &MetricsData) {
-    use crate::metrics::dns::{Choice, PRESETS};
-    let Some(d) = m.dns.as_ref() else { return };
-    if let Some(e) = ui.ping_edit.clone().filter(|e| e.slot == 2) {
-        ping_field(ui, &e);
-        return;
-    }
-    let choice = d.choice();
-    let name = match choice {
-        Choice::Automatic => t("power.dns_auto"),
-        Choice::Preset(i) => PRESETS[i].name.to_string(),
-        Choice::Custom => t("power.dns_custom"),
-    };
-    let open = ui.expanded.contains("dns");
-    let start = ui.y;
-    ui.section(&tf("power.dns_title", &[("iface", &d.alias)]));
-    ui.row(&name, &dns_servers_text(&d.servers));
-    if m.dns_busy {
-        let f = ui.font(9.5, FW_NORMAL);
-        let (_, h) = ui.c.draw_text_clipped(&t("power.dns_busy"), 0, ui.y, ui.w, f, ui.t.accent);
-        ui.y += h + ui.t.s(3.0);
-    }
-    let caught = m.dns_intercepted == Some(true);
-    let warn = if ui.t.light { ORANGE } else { YELLOW };
-    if caught {
-        let f = ui.font(9.5, FW_NORMAL);
-        let (_, h) = ui.c.draw_text_clipped(&format!("\u{26A0} {}", t("power.dns_intercepted")), 0, ui.y, ui.w, f, warn);
-        ui.y += h + ui.t.s(3.0);
-    }
-    toggle_link(ui, "dns", open, &t("power.dns_change"), &t("power.dns_close"));
-    ui.clickable(start, Action::Expand("dns".into()));
-    if !open {
-        ui.hover_tip(start, t("power.dns_tip"));
-        return;
-    }
-    ui.space(3.0);
-    let dim = ui.t.dim;
-    // the automatic servers are only known while they are the ones in use
-    let auto_ip = if choice == Choice::Automatic { d.servers.first().cloned() } else { None };
-    dns_choice(ui, choice == Choice::Automatic, &t("power.dns_auto"), &t("power.dns_auto_detail"), dns_speed(m, auto_ip, dim), Action::Dns(-1));
-    for (i, p) in PRESETS.iter().enumerate() {
-        let detail = p.servers.iter().filter(|s| !s.contains(':')).cloned().collect::<Vec<_>>().join(" \u{00B7} ");
-        let ip = p.servers.first().and_then(|s| s.parse().ok());
-        dns_choice(ui, choice == Choice::Preset(i), p.name, &detail, dns_speed(m, ip, dim), Action::Dns(i as i8));
-    }
-    // Custom applies the saved servers like a preset; without any it opens the editor
-    if m.dns_custom.is_empty() {
-        dns_choice(ui, choice == Choice::Custom, &t("power.dns_custom"), &t("power.dns_custom_set"), None, Action::EditPingHost(2));
-    } else {
-        let ip = crate::metrics::dns::parse_servers(&m.dns_custom).and_then(|l| l.first().cloned());
-        dns_choice(ui, choice == Choice::Custom, &t("power.dns_custom"), &m.dns_custom.replace(", ", " \u{00B7} "), dns_speed(m, ip, dim), Action::DnsCustom);
-        let f = ui.font(9.5, FW_NORMAL);
-        let start = ui.y;
-        let x = ui.t.s(18.0);
-        let (_, h) = ui.c.draw_text(&t("power.dns_edit"), x, ui.y, f, ui.t.accent);
-        ui.y += h + ui.t.s(4.0);
-        ui.clickable(start, Action::EditPingHost(2));
-    }
-    let f = ui.font(9.0, FW_NORMAL);
-    let col = ui.t.dim.alpha(0.8);
-    if caught {
-        battery_view::wrap(ui, &t("power.dns_intercepted_note"), f, warn);
-        ui.y += ui.t.s(2.0);
-    }
-    battery_view::wrap(ui, &t("power.dns_speed_note"), f, col);
-    ui.y += ui.t.s(2.0);
-    battery_view::wrap(ui, &t("power.dns_uac_note"), f, col);
-}
-
-/// A right-aligned accent link with a chevron that opens / closes the block `key`.
-fn toggle_link(ui: &mut Ui, key: &str, open: bool, closed_text: &str, open_text: &str) {
-    let f = ui.font(9.5, FW_NORMAL);
-    let text = if open { open_text } else { closed_text };
-    let start = ui.y;
-    let (cw, ch) = (ui.t.s(7.0) as f32, ui.t.s(3.5) as f32);
-    let (tw, h) = ui.c.measure_text(text, f);
-    let tx = ui.w - tw - ui.t.s(5.0) - cw as i32;
-    ui.c.draw_text(text, tx, ui.y, f, ui.t.accent);
-    let cx = (ui.w - cw as i32) as f32;
-    let cy = ui.y as f32 + h as f32 / 2.0 + 1.0;
-    let (top, tip) = if open { (cy + ch / 2.0, cy - ch / 2.0) } else { (cy - ch / 2.0, cy + ch / 2.0) };
-    let width = ui.t.s(1.2) as f32;
-    ui.c.draw_line(cx, top, cx + cw / 2.0, tip, width, ui.t.accent);
-    ui.c.draw_line(cx + cw / 2.0, tip, cx + cw, top, width, ui.t.accent);
-    ui.y += h + ui.t.s(3.0);
-    ui.clickable(start, Action::Expand(key.to_string()));
-}
-
-/// A text field in the network popup (ping targets, custom DNS servers), in the look of a
-/// Windows 11 text box: card fill, accent underline (red after a refused entry), selection,
-/// caret, and a hint line.
-fn ping_field(ui: &mut Ui, e: &EditView) {
-    let dns = e.slot == 2;
-    let title = match e.slot {
-        0 => t("power.ping_off_title"),
-        1 => format!("{} 2", t("power.ping_off_title")),
-        _ => t("power.dns_custom_title"),
-    };
-    ui.section(&title);
-    for (i, fv) in e.fields.iter().enumerate() {
-        let focused = i == e.focus;
-        if dns {
-            // which server this is, above the field
-            let fc = ui.font(9.5, FW_NORMAL);
-            let (_, ch) = ui.c.draw_text(&t(if i == 0 { "power.dns_primary" } else { "power.dns_secondary" }), 0, ui.y, fc, ui.t.dim);
-            ui.y += ch + ui.t.s(3.0);
-        }
-        let h = ui.t.s(32.0);
-        let r = ui.t.s(6.0) as f32;
-        let top = ui.y;
-        let (fill, stroke) = ui.t.style.card(ui.t.light);
-        ui.c.fill_round_rect(0, top, ui.w, h, r, fill);
-        if focused {
-            // a touch stronger than a card: it has the keyboard
-            ui.c.fill_round_rect(0, top, ui.w, h, r, ui.t.text.alpha(0.04));
-        }
-        ui.c.stroke_round_rect_r(0, top, ui.w, h, r, stroke.unwrap_or(ui.t.dim.alpha(0.22)));
-        let lh = ui.t.s(if focused { 2.0 } else { 1.0 });
-        let line = if e.error && focused { RED } else if focused { ui.t.accent } else { ui.t.dim.alpha(0.5) };
-        ui.c.fill_round_rect(ui.t.s(1.0), top + h - lh, ui.w - ui.t.s(2.0), lh, lh as f32 / 2.0, line);
-        let f = ui.font(11.5, FW_NORMAL);
-        let pad = ui.t.s(10.0);
-        let th = ui.c.measure_text("Xg", f).1;
-        let ty = top + (h - th) / 2 - ui.t.s(1.0);
-        let max_w = ui.w - pad * 2;
-        if fv.text.is_empty() {
-            let ph = match (dns, i) {
-                (false, _) => t("power.ping_placeholder"),
-                (true, 0) => t("power.dns_placeholder"),
-                (true, _) => t("power.dns_placeholder2"),
-            };
-            ui.c.draw_text_clipped(&ph, pad, ty, max_w, f, ui.t.dim.alpha(0.6));
-        } else {
-            let tw = ui.c.measure_text(&fv.text, f).0.min(max_w);
-            if fv.all && focused {
-                ui.c.fill_round_rect(pad - ui.t.s(2.0), ty, tw + ui.t.s(4.0), th, ui.t.s(2.0) as f32, ui.t.accent.alpha(0.38));
-            }
-            ui.c.draw_text_clipped(&fv.text, pad, ty, max_w, f, ui.t.text);
-        }
-        if focused && e.caret_on && !fv.all {
-            let cx = pad + ui.c.measure_text(&fv.before, f).0.min(max_w);
-            ui.c.fill_rect(cx, ty + ui.t.s(1.0), ui.t.s(1.0).max(1), th - ui.t.s(2.0), ui.t.text);
-        }
-        // a click on a field puts the keyboard there and keeps the edit going
-        ui.y = top + h;
-        ui.clickable(top, Action::EditFocus(i as u8));
-        ui.y = top + h + ui.t.s(5.0);
-    }
-    let fh = ui.font(9.0, FW_NORMAL);
-    let (hint, col) = match (e.error, dns) {
-        (true, false) => (t("power.ping_invalid"), RED),
-        (true, true) => (t("power.dns_invalid"), RED),
-        (false, false) => (t("power.ping_hint"), ui.t.dim),
-        (false, true) => (t("power.dns_hint"), ui.t.dim),
-    };
-    battery_view::wrap(ui, &hint, fh, col);
-    ui.y += ui.t.s(4.0);
-}
-
 fn draw_disk(ui: &mut Ui, m: &MetricsData) {
     let line = match m.disks.len() {
         0 => String::new(),
@@ -3097,7 +2628,7 @@ fn draw_disk(ui: &mut Ui, m: &MetricsData) {
         n => tf("popup.physical_disks_n", &[("n", &n.to_string())]),
     };
     let key = if m.disks.len() > 1 { "popup.disks" } else { "popup.disk" };
-    ui.title(&head(m, key), &sub(m, &line));
+    ui.title(&t(key), &line);
     let r: Vec<f32> = m.disk_history.iter().map(|v| v.0).collect();
     let w: Vec<f32> = m.disk_history.iter().map(|v| v.1).collect();
     let max = ui.chart2(&r, &w, 70.0, READ, WRITE, 1024.0 * 1024.0);
@@ -3174,8 +2705,8 @@ fn draw_disk(ui: &mut Ui, m: &MetricsData) {
             ui.clickable(start, Action::ToggleDisk(d.model.clone()));
         }
     }
-    ui.proc_section(&t("popup.top_processes"), m.host.is_empty());
-    ui.processes(&m.top_io, ProcMode::Io, m.top_n, m.host.is_empty());
+    ui.proc_section(&t("popup.top_processes"), None);
+    ui.processes(&m.top_io, ProcMode::Io, m.top_n);
     ui.section(&t("popup.drives"));
     for d in &m.drives {
         let used = d.total.saturating_sub(d.free);

@@ -4,20 +4,15 @@ mod canvas;
 mod config;
 mod diag;
 mod i18n;
-mod input;
 mod menu;
 mod metrics;
 mod about;
 mod backdrop;
 mod popup;
 mod procicon;
-mod remote;
-mod share;
 mod style;
 mod taskbar;
-mod update;
 mod util;
-mod textfield;
 mod widgets;
 
 use canvas::{BLACK, Canvas, Color, WHITE};
@@ -31,7 +26,7 @@ use util::{pcwstr, wide};
 use windows::Win32::UI::Controls::{
     TOOLTIPS_CLASSW, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_NEWTOOLRECTW, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
 };
-use i18n::{t, tf};
+use i18n::t;
 use widgets::{ColorMode, Kind, Theme, Widget};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -43,7 +38,7 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW, Monit
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 
 const TIMER_ID: usize = 1;
 /// floating mode: re-assert the strip above the taskbar (Explorer raises the taskbar over other
@@ -53,19 +48,11 @@ const TIMER_ZORDER: usize = 2;
 /// Explorer raises the taskbar a few milliseconds *after* the events it emits
 const TIMER_ZBURST: usize = 3;
 const ZBURST_TICKS: u32 = 14;
-/// one-shot: quiet update check a while after start
-const TIMER_UPDATE: usize = 4;
-/// the "watch other computers too?" question, a little after the second start
-const TIMER_AGENT_HINT: usize = 9;
-/// how to install the agent on the other machines
-const AGENT_DOCS_URL: &str = "https://github.com/mgvs/winstats/blob/main/docs/agent-quickstart.md";
 const MENU_EXIT: usize = 1;
 const MENU_CONFIG: usize = 2;
 const MENU_RELOAD: usize = 3;
 const MENU_TASKMGR: usize = 4;
 const MENU_ABOUT: usize = 5;
-const MENU_CHECK_UPDATE: usize = 6;
-const MENU_GET_UPDATE: usize = 7;
 
 struct App {
     cfg: Config,
@@ -89,30 +76,13 @@ struct App {
     about: About,
     /// the battery charts in their own window
     charts: popup::chart_window::ChartWindow,
-    /// newer release found by the update check, shown in the menu
-    update_available: Option<String>,
-    remotes: remote::Remotes,
-    /// tooltip window naming the widget under the mouse ("node4-rk1: GPU")
+    /// Tooltip window naming the widget under the mouse.
     tips: HWND,
     /// the strip window and the (rect, text) per widget the tooltip's tools were made for
     tip_bar: HWND,
     tip_items: Vec<(RECT, String)>,
-    /// ICMP probe for the latency rows of the network popup
-    ping: metrics::ping::Ping,
-    /// the second ping target (config ping_host2)
-    ping2: metrics::ping::Ping,
-    /// last DNS read of the active interface, while the network popup is open
-    dns_at: Option<std::time::Instant>,
-    /// DNS response times, measured when the network popup opens
-    dns_bench: metrics::dns::Bench,
-    /// the local network popup was open on the last tick
-    net_was_open: bool,
     sleep: metrics::sleepdrain::SleepTracker,
     keep_awake: bool,
-    /// this machine served to other winstats (Remote > Share this machine)
-    share: Option<share::Share>,
-    /// agents listed in the last Remote submenu, in id order
-    menu_remote: Vec<RemoteEntry>,
     menu_displays: Vec<taskbar::DisplayTaskbar>,
     /// last logged layout (widget kinds and widths), to log only changes
     layout_sig: String,
@@ -120,55 +90,6 @@ struct App {
     fullscreen_hidden: bool,
     wm_taskbar_created: u32,
     ticks: u64,
-}
-
-/// One line of the Remote submenu: a configured machine, or one only heard on the network.
-#[derive(Clone, Debug)]
-struct RemoteEntry {
-    /// config key when configured
-    key: Option<String>,
-    id: String,
-    name: String,
-    os: String,
-    arch: String,
-    address: String,
-    enabled: bool,
-    /// "online", "offline (...)", or "found" for an unconfigured one
-    state: String,
-    /// connected and answering: a green dot in the menu
-    online: bool,
-    /// cpu / mem from the beacon, when heard
-    load: Option<(f32, f32)>,
-    /// modules the agent reports
-    has: Vec<String>,
-    /// cores of two classes (P / E): grouping applies
-    hybrid: bool,
-    /// the core chart has dividers (P / E, clusters or sockets): the splitter option applies
-    splittable: bool,
-}
-
-fn remote_keys(cfg: &Config) -> Vec<String> {
-    cfg.remotes.keys().cloned().collect()
-}
-
-/// Theme for a remote machine's widgets: its own colour modes and its label.
-fn remote_theme(cfg: &Config, base: &Theme, key: &str) -> Theme {
-    let mut t = base.clone();
-    if let Some(rc) = cfg.remotes.get(key) {
-        for (i, k) in widgets::MODULES.iter().enumerate() {
-            t.modes[i] = match rc.colors.get(module_key(*k)) {
-                Some(v) => ColorMode::parse(v),
-                None => ColorMode::Accent,
-            };
-        }
-        t.label = Some(if rc.label.is_empty() { key.to_string() } else { rc.label.clone() });
-        t.labels = rc.labels;
-        t.split_pe = rc.split_pe;
-        t.battery_view = widgets::BatteryView::parse(&rc.battery_view);
-    } else {
-        t.label = Some(key.to_string());
-    }
-    t
 }
 
 /// A full-screen Direct3D game or a presentation is in front: the shell says so, or the
@@ -204,19 +125,6 @@ fn fullscreen_active(own: HWND) -> bool {
     }
 }
 
-/// The machine's theme, or all grey when it has stopped answering.
-fn agent_theme(cfg: &Config, base: &Theme, key: &str, stale: bool) -> Theme {
-    let mut t = remote_theme(cfg, base, key);
-    if stale {
-        let grey = base.dim.alpha(0.6);
-        t.outline = None;
-        t.modes = [ColorMode::Fixed(grey); widgets::MODULE_COUNT];
-        t.accent = grey;
-        t.text = grey;
-    }
-    t
-}
-
 /// A widget being dragged along the strip.
 struct Drag {
     /// index into `widgets` / `cfg.widgets`
@@ -238,6 +146,16 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
 }
 
+fn configured_metrics(cfg: &Config) -> Metrics {
+    let mut metrics = Metrics::new(cfg.top_processes as usize, &cfg.net_disabled, &cfg.disks_disabled);
+    metrics.set_gpu_disabled(&cfg.gpu_disabled);
+    metrics.proc_interval_ms = cfg.proc_update_ms;
+    metrics.set_proc_filter(cfg.proc_show_system, cfg.proc_show_user);
+    metrics.set_gpu_by_vram(cfg.gpu_procs_by_vram);
+    metrics.set_group_pe(cfg.group_pe_cores);
+    metrics
+}
+
 fn main() {
     // `--diag [file]`: dump what every metric source returns and exit (no window, no config)
     let args: Vec<String> = std::env::args().collect();
@@ -247,22 +165,15 @@ fn main() {
     }
     let first_run = !Config::path().exists();
     let mut cfg = Config::load();
-    let keys = remote_keys(&cfg);
-    widgets::normalize(&mut cfg.widgets, &keys);
     i18n::set_language(&cfg.language);
-    let floating = match cfg.mode.as_str() {
-        "floating" => true,
-        "embedded" => false,
-        _ => util::is_windows7(),
-    };
+    let floating = cfg.mode == "floating";
     unsafe {
         // per-monitor DPI where Windows offers it (10 1607+), system DPI awareness otherwise
         if floating || !util::set_per_monitor_dpi() {
             let _ = SetProcessDPIAware();
         }
         // single instance
-        let name = wide("Local\\winstats-single-instance");
-        let _mutex = CreateMutexW(None, false, pcwstr(&name));
+        let _mutex = CreateMutexW(None, false, w!("Local\\winstats-single-instance"));
         if GetLastError() == ERROR_ALREADY_EXISTS {
             log!("already running");
             return;
@@ -281,12 +192,10 @@ fn main() {
     }
 
     let hidden = unsafe {
-        let cls = wide("WinStatsHidden");
-        let title = wide("winstats");
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
-            pcwstr(&cls),
-            pcwstr(&title),
+            w!("WinStatsHidden"),
+            w!("winstats"),
             WS_OVERLAPPED,
             0,
             0,
@@ -294,7 +203,7 @@ fn main() {
             0,
             None,
             None,
-            hinstance,
+            Some(hinstance),
             None,
         )
         .expect("hidden window")
@@ -302,22 +211,15 @@ fn main() {
     metrics::net::watch(hidden);
 
     let wm_taskbar_created = unsafe {
-        let s = wide("TaskbarCreated");
-        let m = RegisterWindowMessageW(pcwstr(&s));
+        let m = RegisterWindowMessageW(w!("TaskbarCreated"));
         // let the broadcast through even if we run elevated
         let _ = ChangeWindowMessageFilterEx(hidden, m, MSGFLT_ALLOW, None);
         m
     };
 
-    let mut metrics = Metrics::new(&cfg.disk, cfg.top_processes as usize, &cfg.net_disabled, &cfg.disks_disabled);
-    metrics.set_gpu_disabled(&cfg.gpu_disabled);
-    metrics.proc_interval_ms = cfg.proc_update_ms;
-    metrics.set_proc_filter(cfg.proc_show_system, cfg.proc_show_user);
-    metrics.set_gpu_by_vram(cfg.gpu_procs_by_vram);
-    metrics.set_group_pe(cfg.group_pe_cores);
+    let metrics = configured_metrics(&cfg);
     if first_run {
         // do not start with widgets this machine cannot feed
-        let before = cfg.widgets.len();
         if !metrics.gpu_available {
             cfg.widgets.retain(|w| widgets::CATALOG.iter().all(|(k, n, _)| *k != Kind::Gpu || *n != w));
         }
@@ -327,29 +229,22 @@ fn main() {
         if !metrics.npu_available {
             cfg.widgets.retain(|w| widgets::CATALOG.iter().all(|(k, n, _)| *k != Kind::Npu || *n != w));
         }
-        if cfg.widgets.len() != before {
-            cfg.save();
-        }
     } else if metrics.npu_available && !cfg.npu_shown {
         // a configuration from before the NPU module: its widget once, after the GPU's
-        if !cfg.widgets.iter().any(|w| widgets::split_name(w) == ("", "npu") || widgets::split_name(w) == ("", "npu_line")) {
-            match cfg.widgets.iter().rposition(|w| matches!(widgets::split_name(w), ("", "gpu" | "gpu_line"))) {
+        if !cfg.widgets.iter().any(|w| matches!(w.as_str(), "npu" | "npu_line")) {
+            match cfg.widgets.iter().rposition(|w| matches!(w.as_str(), "gpu" | "gpu_line")) {
                 Some(p) => cfg.widgets.insert(p + 1, "npu".into()),
                 None => widgets::toggle_widget(&mut cfg.widgets, "npu"),
             }
         }
     }
-    cfg.npu_shown |= metrics.npu_available;
-    cfg.launches = cfg.launches.saturating_add(1);
-    cfg.save();
+    if first_run || (metrics.npu_available && !cfg.npu_shown) {
+        cfg.npu_shown |= metrics.npu_available;
+        cfg.save();
+    }
     let widgets = widgets::build(&cfg.widgets);
     let mut popup = Popup::new(hinstance, "WinStatsPopup", backdrop::Opacity::from_config(&cfg.popup_opacity)).expect("popup window");
-    popup.proc_filter = (cfg.proc_show_system, cfg.proc_show_user);
-    popup.mem_bar = cfg.mem_breakdown_bar;
-    popup.gpu_by_vram = cfg.gpu_procs_by_vram;
-    for key in &cfg.popup_more {
-        popup.toggle_expand(key.clone());
-    }
+    popup.apply_settings(&cfg);
     let about = About::new(hinstance, "WinStatsAbout").expect("about window");
     APP.with(|a| {
         *a.borrow_mut() = Some(App {
@@ -367,20 +262,11 @@ fn main() {
             popup,
             about,
             charts: popup::chart_window::ChartWindow::new(hinstance),
-            update_available: None,
-            remotes: remote::Remotes::new(),
             tips: HWND::default(),
             tip_bar: HWND::default(),
             tip_items: Vec::new(),
-            ping: metrics::ping::Ping::new(&cfg.ping_host),
-            ping2: metrics::ping::Ping::new(&cfg.ping_host2),
-            dns_at: None,
-            dns_bench: Default::default(),
-            net_was_open: false,
             sleep: metrics::sleepdrain::SleepTracker::load(),
             keep_awake: false,
-            share: None,
-            menu_remote: Vec::new(),
             menu_displays: Vec::new(),
             layout_sig: String::new(),
             fullscreen_hidden: false,
@@ -390,21 +276,11 @@ fn main() {
     });
 
     log!("winstats started (build {}, win11={}, floating={})", util::windows_build(), util::is_windows11(), floating);
-    with_app(|app| {
-        let on = app.cfg.discovery;
-        app.remotes.set_discovery(on);
-        app.apply_share();
-        app.tick();
-    });
+    with_app(App::tick);
     unsafe {
-        SetTimer(hidden, TIMER_ID, cfg.update_ms.max(250), None);
-        SetTimer(hidden, TIMER_UPDATE, 20_000, None);
-        // from the second start on, while no other machine is connected
-        if cfg.launches >= 2 && !cfg.agent_hint_shown && cfg.remotes.is_empty() {
-            SetTimer(hidden, TIMER_AGENT_HINT, 8_000, None);
-        }
+        SetTimer(Some(hidden), TIMER_ID, cfg.update_ms.max(250), None);
         if floating {
-            SetTimer(hidden, TIMER_ZORDER, 150, None);
+            SetTimer(Some(hidden), TIMER_ZORDER, 150, None);
             // react immediately when the taskbar is raised (foreground change or any top-level
             // z-order change); the timer above is only a fallback
             use windows::Win32::UI::Accessibility::SetWinEventHook;
@@ -452,7 +328,7 @@ impl App {
             old.restore();
         }
         unsafe {
-            if IsWindow(self.bar).as_bool() {
+            if IsWindow(Some(self.bar)).as_bool() {
                 let _ = DestroyWindow(self.bar);
             }
         }
@@ -482,7 +358,7 @@ impl App {
         if self.taskbar.is_none() {
             return false;
         }
-        let alive = unsafe { IsWindow(self.bar).as_bool() };
+        let alive = unsafe { IsWindow(Some(self.bar)).as_bool() };
         // floating: the strip is a top-level window over the taskbar, there is no parent to check
         let parent_ok = alive && (self.floating || unsafe { GetParent(self.bar).ok() } == self.taskbar.as_ref().map(|t| t.tray));
         if !alive || !parent_ok {
@@ -493,13 +369,11 @@ impl App {
             }
             self.canvas = Canvas::new();
             let hinstance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap().into() };
-            let cls = wide("WinStatsBar");
-            let title = wide("winstats bar");
             let bar = unsafe {
                 CreateWindowExW(
                     WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                    pcwstr(&cls),
-                    pcwstr(&title),
+                    w!("WinStatsBar"),
+                    w!("winstats bar"),
                     WS_POPUP,
                     0,
                     0,
@@ -507,7 +381,7 @@ impl App {
                     10,
                     None,
                     None,
-                    hinstance,
+                    Some(hinstance),
                     None,
                 )
             };
@@ -535,24 +409,9 @@ impl App {
         }
     }
 
-    /// The strip sits on the taskbar: light only where the taskbar can be light. Windows 7 has
-    /// no light taskbar (Aero glass, the blue Basic one), so there the theme setting is for the
-    /// popups only.
-    fn strip_light(&self) -> bool {
-        self.is_light() && !util::is_windows7()
-    }
-
-    /// Colours for the strip.
+    /// Resolve the theme once per draw so every element uses the same colours.
     fn theme(&self) -> Theme {
-        self.theme_for(self.strip_light())
-    }
-
-    /// Colours for the popups and the about box: the theme setting as chosen.
-    fn popup_theme(&self) -> Theme {
-        self.theme_for(self.is_light())
-    }
-
-    fn theme_for(&self, light: bool) -> Theme {
+        let light = self.is_light();
         let tb = self.taskbar.as_ref().unwrap();
         let scale = tb.dpi() as f32 / 96.0;
         // widget row: the taskbar's thickness; a vertical taskbar is wide (it shows labels), so
@@ -614,39 +473,12 @@ impl App {
                 _ => 6,
             },
             modes,
-            label: None,
-        }
-    }
-
-    /// Start or stop serving this machine to follow `cfg.share`.
-    fn apply_share(&mut self) {
-        if self.cfg.share {
-            if self.cfg.share_id.is_empty() {
-                self.cfg.share_id = share::new_id();
-                self.cfg.save();
-            }
-            if self.share.is_none() {
-                self.share = share::Share::start(&self.cfg, &self.metrics);
-            }
-        } else {
-            self.share = None;
-        }
-        self.metrics.want_per_disk = self.share.is_some();
-    }
-
-    /// Draw the popup from whichever machine it shows.
-    /// The popup rows shown / folded away and their order, of the machine the popup shows: each
-    /// machine keeps its own. None for a remote machine that is no longer configured.
-    fn popup_row_prefs(&mut self) -> Option<(&mut Vec<String>, &mut Vec<String>)> {
-        match self.popup.source.clone() {
-            None => Some((&mut self.cfg.popup_rows, &mut self.cfg.popup_order)),
-            Some(key) => self.cfg.remotes.get_mut(&key).map(|rc| (&mut rc.popup_rows, &mut rc.popup_order)),
         }
     }
 
     fn show_charts(&mut self) {
-        let (theme, light) = (self.popup_theme(), self.is_light());
-        self.charts.show(&theme, light, &self.metrics);
+        let theme = self.theme();
+        self.charts.show(&theme, theme.light, &self.metrics);
     }
 
     /// New data for the chart window: drawn on its next paint.
@@ -657,27 +489,17 @@ impl App {
     /// WM_PAINT of the chart window: redraw if out of date, then show it.
     fn paint_charts(&mut self) {
         if self.charts.dirty() {
-            let (theme, light) = (self.popup_theme(), self.is_light());
-            self.charts.render(&theme, light, &self.metrics);
+            let theme = self.theme();
+            self.charts.render(&theme, theme.light, &self.metrics);
         }
         self.charts.paint();
     }
 
     fn render_popup(&mut self, first: bool) {
-        let light = self.is_light();
-        let theme = self.popup_theme();
-        let (rows, order) = self.popup_row_prefs().map(|(r, o)| (r.iter().cloned().collect(), o.clone())).unwrap_or_default();
-        self.popup.rows_flipped = rows;
-        self.popup.row_order = order;
-        match self.popup.source.clone() {
-            None => self.popup.render(&theme, light, &self.metrics, first),
-            Some(key) => {
-                let t = remote_theme(&self.cfg, &theme, &key);
-                if let Some(a) = self.remotes.agents.get(&key) {
-                    self.popup.render(&t, light, &a.data, first);
-                }
-            }
-        }
+        let theme = self.theme();
+        self.popup.rows_flipped = self.cfg.popup_rows.iter().cloned().collect();
+        self.popup.row_order.clone_from(&self.cfg.popup_order);
+        self.popup.render(&theme, theme.light, &self.metrics, first);
     }
 
     fn tick(&mut self) {
@@ -703,13 +525,11 @@ impl App {
                 }
             }
         }
-        let share_details = self.share.as_ref().map_or(false, |s| s.details_wanted());
-        // a master looking at this machine gets the GPU sensors and per-process use too
-        self.metrics.gpu_details = (self.popup.visible && self.popup.source.is_none() && self.popup.kind == Some(Kind::Gpu)) || share_details;
-        self.metrics.npu_details = self.popup.visible && self.popup.source.is_none() && self.popup.kind == Some(Kind::Npu);
-        self.metrics.control_details = self.popup.visible && self.popup.source.is_none() && self.popup.kind == Some(Kind::Battery);
-        // the power worker samples fast only while the local battery or CPU popup is open
-        let power_open = self.popup.visible && self.popup.source.is_none() && matches!(self.popup.kind, Some(Kind::Battery) | Some(Kind::Cpu));
+        self.metrics.gpu_details = self.popup.visible && self.popup.kind == Some(Kind::Gpu);
+        self.metrics.npu_details = self.popup.visible && self.popup.kind == Some(Kind::Npu);
+        self.metrics.control_details = self.popup.visible && self.popup.kind == Some(Kind::Battery);
+        // The power worker samples fast only while the battery or CPU popup is open.
+        let power_open = self.popup.visible && matches!(self.popup.kind, Some(Kind::Battery) | Some(Kind::Cpu));
         if let Some(p) = self.metrics.power_mon.as_ref() {
             p.set_active(power_open, self.cfg.update_ms);
         }
@@ -717,51 +537,7 @@ impl App {
         // per-process sampling only for the popups that list processes (it is the heaviest part
         // of a tick, and it runs on the thread that also animates the battery flow)
         let lists = matches!(self.popup.kind, Some(Kind::Cpu) | Some(Kind::Mem) | Some(Kind::Gpu) | Some(Kind::Npu) | Some(Kind::Disk));
-        self.metrics.update((self.popup.visible && self.popup.source.is_none() && lists) || share_details);
-        // latency probe only while the local network popup is open
-        let net_open = self.popup.visible && self.popup.source.is_none() && self.popup.kind == Some(Kind::Net);
-        self.ping.set(net_open, &self.cfg.ping_host);
-        let (lat, jit, target) = self.ping.read();
-        // the section title names what is actually measured (a fallback may be in use)
-        self.metrics.net_ping_host = if self.cfg.ping_host.is_empty() || target.is_empty() { self.cfg.ping_host.clone() } else { target };
-        self.metrics.net_latency = lat;
-        self.metrics.net_jitter = jit;
-        self.ping2.set(net_open, &self.cfg.ping_host2);
-        let (lat, jit, target) = self.ping2.read();
-        self.metrics.net_ping_host2 = if self.cfg.ping_host2.is_empty() || target.is_empty() { self.cfg.ping_host2.clone() } else { target };
-        self.metrics.net_latency2 = lat;
-        self.metrics.net_jitter2 = jit;
-        // DNS of the active interface, while the network popup shows it
-        if net_open && self.dns_at.map_or(true, |t| t.elapsed().as_secs() >= 5) {
-            self.dns_at = Some(std::time::Instant::now());
-            self.metrics.dns = metrics::dns::read(&self.metrics.net_iface);
-            self.metrics.dns_custom = self.cfg.dns_custom.clone();
-        }
-        // DNS response times: only while the DNS list is open (they send queries to the public
-        // resolvers), once per opening and every 2 min while it stays open; the server in use
-        // first, then the presets, then the user's own
-        let dns_open = net_open && self.popup.visible && self.popup.source.is_none() && self.popup.is_expanded("dns");
-        if dns_open && (!self.net_was_open || self.dns_bench.started.map_or(true, |t| t.elapsed().as_secs() >= 120)) {
-            use std::net::IpAddr;
-            let mut list: Vec<IpAddr> = Vec::new();
-            if let Some(d) = self.metrics.dns.as_ref() {
-                list.extend(d.servers.first().cloned());
-            }
-            for p in metrics::dns::PRESETS {
-                list.extend(p.servers.first().and_then(|s| s.parse::<IpAddr>().ok()));
-            }
-            if let Some(c) = metrics::dns::parse_servers(&self.cfg.dns_custom) {
-                list.extend(c.first().cloned());
-            }
-            let mut seen = Vec::new();
-            list.retain(|ip| if seen.contains(ip) { false } else { seen.push(*ip); true });
-            self.dns_bench.start(list);
-        }
-        self.net_was_open = dns_open;
-        let bench = self.dns_bench.snapshot();
-        self.metrics.dns_speed = bench.times;
-        self.metrics.dns_speed_running = bench.running;
-        self.metrics.dns_intercepted = bench.intercepted;
+        self.metrics.update(self.popup.visible && lists);
         // standby tracking
         let now_unix = util::now_unix();
         if let Some(b) = self.metrics.data.battery {
@@ -774,17 +550,6 @@ impl App {
             }
         }
         self.metrics.data.keep_awake = self.keep_awake;
-        if let Some(s) = self.share.as_mut() {
-            s.publish(&self.cfg, &self.metrics);
-        }
-        if self.remotes.poll(&mut self.cfg) {
-            self.cfg.save();
-        }
-        if self.popup.visible {
-            if let Some(key) = self.popup.source.clone() {
-                self.remotes.request_details(&key, self.cfg.top_processes as usize);
-            }
-        }
         if !self.fullscreen_hidden {
             self.render();
         }
@@ -798,11 +563,8 @@ impl App {
 
     /// Layout, draw and present the strip (and the popup) from the current metrics.
     fn render(&mut self) {
-        if self.taskbar.is_none() {
-            return;
-        }
+        let Some(tb) = self.taskbar.as_ref() else { return };
         let theme = self.theme();
-        let tb = self.taskbar.as_ref().unwrap();
         // on a vertical taskbar the widgets are stacked top to bottom, each in a row of `h`
         let vertical = tb.vertical();
         let thick = tb.thickness();
@@ -811,20 +573,11 @@ impl App {
         let edge = theme.s(6.0);
         // natural widths; a chart marked as stretched (vertical taskbar) grows later to fill
         // what is left of its row
-        let mut widths: Vec<i32> = Vec::with_capacity(self.widgets.len());
-        for w in self.widgets.iter() {
-            widths.push(match w.source() {
-                None => w.width(&mut self.canvas, &theme, &self.metrics),
-                // a remote machine that stopped answering fades to grey, then takes no room;
-                // its place in the order is kept
-                Some(key) => match self.remotes.agents.get(key) {
-                    Some(a) if a.visible => w.width(&mut self.canvas, &agent_theme(&self.cfg, &theme, key, a.stale), &a.data),
-                    _ => 0,
-                },
-            });
-        }
-        let visible: Vec<(usize, i32)> = widths.iter().cloned().enumerate().filter(|(_, w)| *w > 0).collect();
-        let stretched = |i: usize| vertical && self.cfg.widgets.get(i).map_or(false, |n| self.cfg.stretched.contains(n));
+        let visible: Vec<_> = self.widgets.iter().enumerate().filter_map(|(i, widget)| {
+            let width = widget.width(&mut self.canvas, &theme, &self.metrics);
+            (width > 0).then_some((i, width))
+        }).collect();
+        let stretched = |i: usize| vertical && self.cfg.widgets.get(i).is_some_and(|n| self.cfg.stretched.contains(n));
         // cells: (widget index, main-axis start, cross-axis start, width)
         let mut cells: Vec<(usize, i32, i32, i32)> = Vec::with_capacity(visible.len());
         let total;
@@ -887,7 +640,7 @@ impl App {
         let y = (h - theme.inner_h) / 2;
         self.layout.clear();
         // one line per layout change so tests and bug reports can find the widgets
-        let sig: Vec<String> = visible.iter().map(|(i, w)| format!("{}{:?}@{}", self.widgets[*i].source().map(|s| format!("{s}/")).unwrap_or_default(), self.widgets[*i].kind(), w)).collect();
+        let sig: Vec<String> = visible.iter().map(|(i, w)| format!("{:?}@{w}", self.widgets[*i].kind())).collect();
         let sig = sig.join(" ");
         if sig != self.layout_sig {
             self.layout_sig = sig.clone();
@@ -904,14 +657,7 @@ impl App {
             } else {
                 &theme
             };
-            match self.widgets[*i].source() {
-                None => self.widgets[*i].draw(&mut self.canvas, wx, wy, th, &self.metrics),
-                Some(key) => {
-                    if let Some(a) = self.remotes.agents.get(key) {
-                        self.widgets[*i].draw(&mut self.canvas, wx, wy, &agent_theme(&self.cfg, th, key, a.stale), &a.data);
-                    }
-                }
-            }
+            self.widgets[*i].draw(&mut self.canvas, wx, wy, th, &self.metrics);
             let cell = if vertical {
                 (main - gap / 2, main + h + gap / 2, cross - gap / 2, cross + w + gap / 2)
             } else {
@@ -922,7 +668,7 @@ impl App {
         if let Some(d) = self.drag.as_ref().filter(|d| d.active) {
             // dim the dragged widget and mark the insertion slot nearest to the pointer
             if let Some((_, _, x0, x1, q0, q1)) = self.layout.iter().find(|(i, ..)| *i == d.widget) {
-                let bg = if self.strip_light() { Color::rgba(255, 255, 255, 140) } else { Color::rgba(0, 0, 0, 140) };
+                let bg = if theme.light { Color::rgba(255, 255, 255, 140) } else { Color::rgba(0, 0, 0, 140) };
                 if vertical {
                     self.canvas.fill_rect(*q0 + gap / 2, *x0 + gap / 2, q1 - q0 - gap, x1 - x0 - gap, bg);
                 } else {
@@ -988,36 +734,21 @@ impl App {
         }
     }
 
-    /// Hover names for the placed widgets: the module, and for a remote machine its name first
-    /// ("node4-rk1: GPU", with "offline" while it does not answer). One tooltip tool per widget;
-    /// the tools are rebuilt only when the set of widgets changes, otherwise their rectangles and
-    /// texts are updated in place so a tip that is showing stays up.
+    /// Keep a visible tooltip open by updating its rectangle and module name in place.
     fn update_tips(&mut self, vertical: bool) {
         let items: Vec<(RECT, String)> = self
             .layout
             .iter()
-            .map(|(i, kind, p0, p1, q0, q1)| {
+            .map(|(_, kind, p0, p1, q0, q1)| {
                 let rect = if vertical {
                     RECT { left: *q0, top: *p0, right: *q1, bottom: *p1 }
                 } else {
                     RECT { left: *p0, top: *q0, right: *p1, bottom: *q1 }
                 };
-                let text = match self.widgets.get(*i).and_then(|w| w.source()) {
-                    None => kind.title(),
-                    Some(key) => {
-                        let name = self.cfg.remotes.get(key).map(|r| r.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| key.to_string());
-                        let stale = self.remotes.agents.get(key).map_or(true, |a| a.stale);
-                        let mut s = format!("{name}: {}", kind.title());
-                        if stale {
-                            s.push_str(&format!(" \u{00B7} {}", t("remote.offline")));
-                        }
-                        s
-                    }
-                };
-                (rect, text)
+                (rect, kind.title())
             })
             .collect();
-        let rebuild = self.tip_bar != self.bar || self.tip_items.len() != items.len() || !unsafe { IsWindow(self.tips).as_bool() };
+        let rebuild = self.tip_bar != self.bar || self.tip_items.len() != items.len() || !unsafe { IsWindow(Some(self.tips)).as_bool() };
         if !rebuild && self.tip_items == items {
             return;
         }
@@ -1035,7 +766,7 @@ impl App {
         };
         unsafe {
             if rebuild {
-                if IsWindow(self.tips).as_bool() {
+                if IsWindow(Some(self.tips)).as_bool() {
                     let _ = DestroyWindow(self.tips);
                 }
                 let hinstance: HINSTANCE = GetModuleHandleW(None).map(|h| h.into()).unwrap_or_default();
@@ -1050,26 +781,26 @@ impl App {
                     CW_USEDEFAULT,
                     CW_USEDEFAULT,
                     CW_USEDEFAULT,
-                    self.hidden,
+                    Some(self.hidden),
                     None,
-                    hinstance,
+                    Some(hinstance),
                     None,
                 )
                 .unwrap_or_default();
                 for (uid, (rect, text)) in items.iter().enumerate() {
                     let mut w = wide(text);
                     let ti = tool(uid, *rect, &mut w, self.bar);
-                    SendMessageW(self.tips, TTM_ADDTOOLW, WPARAM(0), LPARAM(&ti as *const _ as isize));
+                    SendMessageW(self.tips, TTM_ADDTOOLW, None, Some(LPARAM(&raw const ti as isize)));
                 }
             } else {
                 for (uid, ((rect, text), (old_rect, old_text))) in items.iter().zip(self.tip_items.iter()).enumerate() {
                     let mut w = wide(text);
                     let ti = tool(uid, *rect, &mut w, self.bar);
                     if rect != old_rect {
-                        SendMessageW(self.tips, TTM_NEWTOOLRECTW, WPARAM(0), LPARAM(&ti as *const _ as isize));
+                        SendMessageW(self.tips, TTM_NEWTOOLRECTW, None, Some(LPARAM(&raw const ti as isize)));
                     }
                     if text != old_text {
-                        SendMessageW(self.tips, TTM_UPDATETIPTEXTW, WPARAM(0), LPARAM(&ti as *const _ as isize));
+                        SendMessageW(self.tips, TTM_UPDATETIPTEXTW, None, Some(LPARAM(&raw const ti as isize)));
                     }
                 }
             }
@@ -1080,7 +811,7 @@ impl App {
 
     /// Bar-client (x, y) as (position along the strip, position across it).
     fn axes(&self, x: i32, y: i32) -> (i32, i32) {
-        if self.taskbar.as_ref().map_or(false, |t| t.vertical()) {
+        if self.taskbar.as_ref().is_some_and(Taskbar::vertical) {
             (y, x)
         } else {
             (x, y)
@@ -1096,7 +827,6 @@ impl App {
     /// Left click on the strip at bar-client (x, y).
     fn click(&mut self, x: i32, y: i32) {
         let Some((wi, kind, p0, p1, q0, q1)) = self.widget_at(x, y) else { return };
-        let source = self.widgets.get(wi).and_then(|w| w.source().map(|s| s.to_string()));
         let Some(tb) = self.taskbar.as_ref() else { return };
         let mut bar_rc = RECT::default();
         let mut tray_rc = RECT::default();
@@ -1109,26 +839,21 @@ impl App {
         } else {
             RECT { left: bar_rc.left + p0, top: bar_rc.top, right: bar_rc.left + p1, bottom: bar_rc.bottom }
         };
-        if self.popup.toggle(kind, source.clone(), wi, anchor, tray_rc) {
-            match source {
-                None => {
-                    self.metrics.gpu_details = kind == Kind::Gpu;
-                    self.metrics.npu_details = kind == Kind::Npu;
-                    self.metrics.control_details = kind == Kind::Battery;
-                    if kind == Kind::Battery {
-                        self.metrics.read_controls();
-                    }
-                    self.metrics.begin_details()
-                }
-                Some(key) => self.remotes.request_details(&key, self.cfg.top_processes as usize),
+        if self.popup.toggle(kind, wi, anchor, tray_rc) {
+            self.metrics.gpu_details = kind == Kind::Gpu;
+            self.metrics.npu_details = kind == Kind::Npu;
+            self.metrics.control_details = kind == Kind::Battery;
+            if kind == Kind::Battery {
+                self.metrics.read_controls();
             }
+            self.metrics.begin_details();
             self.render_popup(true);
         }
     }
 
     /// Insertion slot (0..=visible count) whose boundary is nearest to bar-client x.
     fn drop_slot(&self, x: i32, y: i32) -> usize {
-        if self.taskbar.as_ref().map_or(false, |t| t.vertical()) {
+        if self.taskbar.as_ref().is_some_and(Taskbar::vertical) {
             return self.drop_slot_vertical(x, y);
         }
         let mut best = 0usize;
@@ -1249,7 +974,7 @@ impl App {
         self.raise_bar();
         if self.zburst == 0 {
             unsafe {
-                SetTimer(self.hidden, TIMER_ZBURST, 16, None);
+                SetTimer(Some(self.hidden), TIMER_ZBURST, 16, None);
             }
         }
         self.zburst = ZBURST_TICKS;
@@ -1263,30 +988,23 @@ impl App {
         }
         let Some(tb) = self.taskbar.as_ref() else { return };
         unsafe {
-            if IsWindow(self.bar).as_bool() && tb.covers(self.bar) {
-                let _ = SetWindowPos(self.bar, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            if IsWindow(Some(self.bar)).as_bool() && tb.covers(self.bar) {
+                let _ = SetWindowPos(self.bar, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
     }
 
     fn reload(&mut self) {
+        self.popup.hide("reload");
         self.cfg = Config::load();
-        let keys = remote_keys(&self.cfg);
-        widgets::normalize(&mut self.cfg.widgets, &keys);
-        let on = self.cfg.discovery;
-        self.remotes.set_discovery(on);
-        self.share = None;
         i18n::set_language(&self.cfg.language);
         self.widgets = widgets::build(&self.cfg.widgets);
-        self.metrics = Metrics::new(&self.cfg.disk, self.cfg.top_processes as usize, &self.cfg.net_disabled, &self.cfg.disks_disabled);
-        self.metrics.set_gpu_disabled(&self.cfg.gpu_disabled);
-        self.metrics.proc_interval_ms = self.cfg.proc_update_ms;
-        self.metrics.set_proc_filter(self.cfg.proc_show_system, self.cfg.proc_show_user);
-        self.metrics.set_group_pe(self.cfg.group_pe_cores);
-        self.apply_share();
+        self.metrics = configured_metrics(&self.cfg);
+        self.popup.apply_settings(&self.cfg);
         unsafe {
-            SetTimer(self.hidden, TIMER_ID, self.cfg.update_ms.max(250), None);
+            SetTimer(Some(self.hidden), TIMER_ID, self.cfg.update_ms.max(250), None);
         }
+        self.tick();
         log!("config reloaded");
     }
 
@@ -1297,7 +1015,7 @@ impl App {
             if !self.charts.hwnd.is_invalid() {
                 let _ = DestroyWindow(self.charts.hwnd);
             }
-            if IsWindow(self.bar).as_bool() {
+            if IsWindow(Some(self.bar)).as_bool() {
                 let _ = DestroyWindow(self.bar);
             }
         }
@@ -1326,20 +1044,6 @@ unsafe extern "system" fn shell_event_proc(
 unsafe extern "system" fn hidden_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_TIMER => {
-            if wparam.0 == TIMER_UPDATE {
-                unsafe {
-                    let _ = KillTimer(hwnd, TIMER_UPDATE);
-                }
-                update::check_async(hwnd, false);
-                return LRESULT(0);
-            }
-            if wparam.0 == TIMER_AGENT_HINT {
-                unsafe {
-                    let _ = KillTimer(hwnd, TIMER_AGENT_HINT);
-                }
-                agent_hint(hwnd);
-                return LRESULT(0);
-            }
             if wparam.0 == TIMER_ZORDER {
                 with_app(|app| app.raise_bar());
                 return LRESULT(0);
@@ -1350,7 +1054,7 @@ unsafe extern "system" fn hidden_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                     app.zburst = app.zburst.saturating_sub(1);
                     if app.zburst == 0 {
                         unsafe {
-                            let _ = KillTimer(app.hidden, TIMER_ZBURST);
+                            let _ = KillTimer(Some(app.hidden), TIMER_ZBURST);
                         }
                     }
                 });
@@ -1363,33 +1067,11 @@ unsafe extern "system" fn hidden_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
-        // Windows is shutting down or restarting: stop sharing now, which tells the masters
-        WM_ENDSESSION if wparam.0 != 0 => {
-            with_app(|app| app.share = None);
-            LRESULT(0)
-        }
-        update::WM_APP_UPDATE => {
-            update_result(hwnd, wparam.0 == 1);
-            LRESULT(0)
-        }
-        WM_APP_DNS_DONE => {
-            // the elevated DNS command finished: show what is set now
-            with_app(|app| {
-                app.metrics.dns_busy = false;
-                log!("dns: command finished, exit code {}", wparam.0);
-                app.metrics.dns = metrics::dns::read(&app.metrics.net_iface);
-                app.dns_at = Some(std::time::Instant::now());
-                if app.popup.visible && app.popup.source.is_none() {
-                    app.render_popup(false);
-                }
-            });
-            LRESULT(0)
-        }
         metrics::net::WM_APP_NET => {
             with_app(|app| {
                 app.metrics.refresh_net();
                 log!("net: interfaces changed, {} listed", app.metrics.net_ifaces.len());
-                if app.popup.visible && app.popup.source.is_none() {
+                if app.popup.visible {
                     app.popup.relayout();
                     app.render_popup(false);
                 }
@@ -1446,10 +1128,8 @@ unsafe extern "system" fn bar_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             });
             LRESULT(0)
         }
-        WM_LBUTTONDBLCLK => {
-            open_taskmgr();
-            LRESULT(0)
-        }
+        // The first click already toggled the popup. Ignore the second press.
+        WM_LBUTTONDBLCLK => LRESULT(0),
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -1473,19 +1153,6 @@ unsafe extern "system" fn about_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             with_app(|app| app.about.click(x, y));
             LRESULT(0)
-        }
-        WM_SETCURSOR => {
-            // hand over links, arrow elsewhere
-            let mut pt = POINT::default();
-            unsafe {
-                let _ = GetCursorPos(&mut pt);
-                let _ = ScreenToClient(hwnd, &mut pt);
-            }
-            let link = with_app(|app| app.about.is_link_at(pt.x, pt.y)).unwrap_or(false);
-            unsafe {
-                let _ = SetCursor(LoadCursorW(None, if link { IDC_HAND } else { IDC_ARROW }).unwrap_or_default());
-            }
-            LRESULT(1)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
@@ -1547,7 +1214,7 @@ unsafe extern "system" fn chart_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {
             unsafe {
-                let _ = SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
+                let _ = SetCursor(LoadCursorW(None, IDC_ARROW).ok());
             }
             LRESULT(1)
         }
@@ -1577,12 +1244,6 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             // to move (a drag); everything else reacts at once
             let pressed = with_app(|app| {
                 let action = app.popup.click(x, y);
-                // a click outside the open text field ends its edit (keeping what was typed)
-                let on_field = matches!(action, Some(popup::Action::EditFocus(_))) || matches!((&action, app.popup.edit.as_ref()), (Some(popup::Action::EditPingHost(s)), Some(e)) if *s == e.slot);
-                if app.popup.edit.is_some() && !on_field {
-                    app.edit_blur();
-                    app.render_popup(false);
-                }
                 if app.popup.press(x, y) {
                     return true;
                 }
@@ -1593,7 +1254,8 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             })
             .unwrap_or(false);
             if pressed {
-                SetCapture(hwnd);
+                // This window owns the drag until button-up or WM_CAPTURECHANGED.
+                unsafe { SetCapture(hwnd) };
             }
             LRESULT(0)
         }
@@ -1603,7 +1265,7 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             let action = with_app(|app| app.popup.release(x, y)).flatten();
             if let Some(released) = action {
                 // outside with_app: losing the capture sends WM_CAPTURECHANGED right away
-                let _ = ReleaseCapture();
+                let _ = unsafe { ReleaseCapture() };
                 with_app(|app| match released {
                     Some(action) => app.popup_action(action),
                     None => app.render_popup(false),
@@ -1622,29 +1284,31 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_SETCURSOR => {
             // hand over the rows that react to a click, up-down arrows while a row is dragged
             let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = ScreenToClient(hwnd, &mut pt);
-            if with_app(|app| app.popup.dragging()).unwrap_or(false) {
-                if let Ok(c) = LoadCursorW(None, IDC_SIZENS) {
-                    SetCursor(c);
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                let _ = ScreenToClient(hwnd, &mut pt);
+            }
+            let cursor = with_app(|app| {
+                if app.popup.dragging() {
+                    Some(IDC_SIZENS)
+                } else {
+                    (app.popup.visible && app.popup.click_target(pt.x, pt.y)).then_some(IDC_HAND)
+                }
+            }).flatten();
+            if let Some(id) = cursor {
+                if let Ok(c) = unsafe { LoadCursorW(None, id) } {
+                    unsafe { SetCursor(Some(c)) };
                 }
                 return LRESULT(1);
             }
-            let clickable = with_app(|app| app.popup.visible && app.popup.click_target(pt.x, pt.y)).unwrap_or(false);
-            if clickable {
-                if let Ok(c) = LoadCursorW(None, IDC_HAND) {
-                    SetCursor(c);
-                }
-                return LRESULT(1);
-            }
-            DefWindowProcW(hwnd, msg, wparam, lparam)
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             // ask for WM_MOUSELEAVE so hover highlights go away when the mouse leaves
             let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-            let _ = TrackMouseEvent(&mut tme);
+            let _ = unsafe { TrackMouseEvent(&mut tme) };
             with_app(|app| {
                 if app.popup.visible && app.popup.mouse_move(x, y) {
                     app.render_popup(false);
@@ -1664,8 +1328,10 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             // the DWM-backed popup keeps no layered bitmap: repaint the last frame
             if with_app(|app| app.popup.paint()).is_none() {
                 let mut ps = PAINTSTRUCT::default();
-                BeginPaint(hwnd, &mut ps);
-                let _ = EndPaint(hwnd, &ps);
+                unsafe {
+                    BeginPaint(hwnd, &mut ps);
+                    let _ = EndPaint(hwnd, &ps);
+                }
             }
             LRESULT(0)
         }
@@ -1677,7 +1343,7 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             // a popup taller than the screen scrolls: three rows per notch
             let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
             with_app(|app| {
-                let step = app.popup_theme().s(66.0);
+                let step = app.theme().s(66.0);
                 if app.popup.visible && app.popup.scroll_by(-delta * step / 120) {
                     app.render_popup(false);
                 }
@@ -1709,47 +1375,43 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             LRESULT(0)
         }
         WM_KEYDOWN => {
-            let editing = with_app(|app| app.popup.edit.is_some()).unwrap_or(false);
-            if editing {
-                // the text field has the keyboard: Esc ends the edit, not the popup
-                with_app(|app| app.edit_key(wparam.0 as u32));
-            } else if wparam.0 == 0x1B {
+            if wparam.0 == 0x1B {
                 with_app(|app| app.popup.hide("escape"));
             }
-            LRESULT(0)
-        }
-        WM_CHAR => {
-            with_app(|app| {
-                if let Some(e) = app.popup.edit.as_mut() {
-                    if let Some(c) = char::from_u32(wparam.0 as u32) {
-                        if e.field().insert(c) == textfield::KeyResult::Changed {
-                            app.popup.edit_touched();
-                            app.render_popup(false);
-                        }
-                    }
-                }
-            });
-            LRESULT(0)
-        }
-        WM_TIMER if wparam.0 == popup::EDIT_TIMER => {
-            // caret blink
-            with_app(|app| {
-                if app.popup.visible && app.popup.edit.is_some() {
-                    app.render_popup(false);
-                }
-            });
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
+#[cfg(not(test))]
 fn open_taskmgr() {
-    let verb = wide("open");
-    let file = wide("taskmgr.exe");
+    let Some(path) = util::system_file("taskmgr.exe") else { return };
+    let path = windows::core::HSTRING::from(path.as_os_str());
     unsafe {
-        ShellExecuteW(None, pcwstr(&verb), pcwstr(&file), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        ShellExecuteW(None, w!("open"), &path, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TASKMGR_REQUESTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn open_taskmgr() {
+    TASKMGR_REQUESTS.set(TASKMGR_REQUESTS.get() + 1);
+}
+
+#[test]
+fn task_manager_only_opens_from_the_menu() {
+    TASKMGR_REQUESTS.set(0);
+    unsafe {
+        bar_wndproc(HWND::default(), WM_LBUTTONDBLCLK, WPARAM(0), LPARAM(0));
+    }
+    assert_eq!(TASKMGR_REQUESTS.get(), 0);
+    menu_command(MENU_TASKMGR as u32);
+    assert_eq!(TASKMGR_REQUESTS.get(), 1);
 }
 
 const MENU_WIDGET_BASE: usize = 100;
@@ -1797,37 +1459,9 @@ const MENU_ANIM_ON: usize = 516;
 const MENU_ANIM_OFF: usize = 517;
 /// language: MENU_LANG_BASE = system language, then one entry per locale
 const MENU_LANG_BASE: usize = 600;
-/// Remote submenu: the discovery toggle, then one block of ids per listed agent
-const MENU_REMOTE_DISCOVERY: usize = 700;
-const MENU_REMOTE_SHARE: usize = 701;
-/// opens the dialog that adds a machine discovery cannot reach (another network, a cloud VM)
-const MENU_REMOTE_ADD: usize = 702;
 /// + index in `BatteryView::ALL`: the battery widget's layout
 const MENU_BATTERY_VIEW_BASE: usize = 540;
-/// opens the agent quickstart page
-const MENU_REMOTE_INSTALL: usize = 703;
 const MENU_DISPLAY_BASE: usize = 1000;
-const MENU_REMOTE_BASE: usize = 2000;
-const MENU_REMOTE_STRIDE: usize = 200;
-/// items inside an agent's block
-const RM_CONNECT: usize = 0;
-const RM_FORGET: usize = 1;
-const RM_LEFT: usize = 2;
-const RM_RIGHT: usize = 3;
-const RM_WIDGET: usize = 10;
-const RM_COLOR: usize = 40;
-const RM_COLOR_STRIDE: usize = 16;
-const RM_SPLIT_PE: usize = 4;
-const RM_GROUP_PE: usize = 5;
-const RM_LABELS: usize = 6;
-/// opens the dialog that edits the machine's label
-const RM_EDIT_LABEL: usize = 7;
-/// opens the dialog that edits the machine's token
-const RM_EDIT_TOKEN: usize = 8;
-/// + index in `BatteryView::ALL`: the machine's battery widget layout
-const RM_BATTERY_VIEW: usize = 160;
-/// + CATALOG index: stretch that chart of the machine (vertical taskbar)
-const RM_STRETCH: usize = 170;
 const TOP_COUNTS: &[u32] = &[5, 8, 10, 15, 20];
 const CHART_WIDTHS: &[(u32, &str)] = &[(34, "menu.small"), (48, "menu.medium"), (64, "menu.large"), (96, "menu.extra_large")];
 const FONT_SIZES: &[(f32, &str)] = &[(0.85, "menu.small"), (1.0, "menu.normal"), (1.15, "menu.large"), (1.3, "menu.extra_large")];
@@ -1873,109 +1507,6 @@ unsafe fn color_entries(sub: HMENU, base: usize, current: &str, cfg: &Config, dp
 }
 const INTERVALS: &[(u32, &str)] = &[(500, "0.5 s"), (1000, "1 s"), (2000, "2 s"), (5000, "5 s")];
 
-/// Remote submenu: discovery toggle, then one submenu per machine (configured or heard).
-unsafe fn remote_menu(cfg: &Config, entries: &[RemoteEntry], dpi: u32, vertical: bool) -> Option<HMENU> {
-    unsafe {
-        let rm = CreatePopupMenu().ok()?;
-        menu_item(rm, MENU_REMOTE_DISCOVERY, &t("menu.discovery"), cfg.discovery);
-        menu_item(rm, MENU_REMOTE_SHARE, &t("menu.share"), cfg.share);
-        menu_item(rm, MENU_REMOTE_ADD, &t("menu.add_address"), false);
-        menu_item(rm, MENU_REMOTE_INSTALL, &t("menu.install_agent"), false);
-        let _ = AppendMenuW(rm, MF_SEPARATOR, 0, PCWSTR::null());
-        if entries.is_empty() {
-            let txt = wide(&t(if cfg.discovery { "menu.no_agents" } else { "menu.discovery_off" }));
-            let _ = AppendMenuW(rm, MF_STRING | MF_GRAYED, 0, pcwstr(&txt));
-            return Some(rm);
-        }
-        for (ei, e) in entries.iter().enumerate() {
-            let base = MENU_REMOTE_BASE + ei * MENU_REMOTE_STRIDE;
-            let sub = CreatePopupMenu().ok()?;
-            match &e.key {
-                None => menu_item(sub, base + RM_CONNECT, &t("menu.connect"), false),
-                Some(key) => {
-                    menu_item(sub, base + RM_CONNECT, &t("menu.connected"), e.enabled);
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-                    let rc = cfg.remotes.get(key);
-                    for (mi, kind) in widgets::MODULES.iter().enumerate() {
-                        let feed = match kind {
-                            Kind::Gpu => e.has.iter().any(|h| h == "gpu"),
-                            // agents report no accelerators
-                            Kind::Npu => false,
-                            Kind::Battery => e.has.iter().any(|h| h == "battery"),
-                            _ => true,
-                        };
-                        if !feed {
-                            continue;
-                        }
-                        let ms = CreatePopupMenu().ok()?;
-                        for (i, (k, name, title)) in widgets::CATALOG.iter().enumerate() {
-                            if k != kind {
-                                continue;
-                            }
-                            let full = format!("{key}/{name}");
-                            let on = cfg.widgets.iter().any(|w| *w == full);
-                            menu_item(ms, base + RM_WIDGET + i, &t(title), on);
-                            if vertical && on && widgets::is_chart(name) {
-                                menu_item(ms, base + RM_STRETCH + i, &t("menu.stretch_chart"), cfg.stretched.iter().any(|w| *w == full));
-                            }
-                        }
-                        if *kind != Kind::Battery {
-                            let _ = AppendMenuW(ms, MF_SEPARATOR, 0, PCWSTR::null());
-                            let cs = CreatePopupMenu().ok()?;
-                            let current = rc.and_then(|r| r.colors.get(module_key(*kind))).map(String::as_str).unwrap_or("accent");
-                            let cb = base + RM_COLOR + mi * RM_COLOR_STRIDE;
-                            color_entries(cs, cb, current, cfg, dpi);
-                            menu_submenu(ms, cs, &t("menu.colour"));
-                        } else {
-                            let current = widgets::BatteryView::parse(rc.map_or("horizontal", |r| r.battery_view.as_str()));
-                            let vs = CreatePopupMenu().ok()?;
-                            for (i, (v, _, title)) in widgets::BatteryView::ALL.iter().enumerate() {
-                                menu_item(vs, base + RM_BATTERY_VIEW + i, &t(title), *v == current);
-                            }
-                            menu_submenu(ms, vs, &t("menu.battery_view"));
-                        }
-                        if *kind == Kind::Cpu && e.splittable {
-                            // one divider setting for P / E boundaries, clusters and sockets
-                            menu_item(ms, base + RM_SPLIT_PE, &t(if e.hybrid { "menu.show_pe_splitter" } else { "menu.show_splitter" }), rc.map_or(true, |r| r.split_pe));
-                        }
-                        if *kind == Kind::Cpu && e.hybrid {
-                            menu_item(ms, base + RM_GROUP_PE, &t("menu.group_pe_cores"), rc.map_or(false, |r| r.group_pe));
-                        }
-                        let on = cfg.widgets.iter().any(|w| widgets::split_name(w).0 == key && widgets::CATALOG.iter().any(|(k2, n, _)| k2 == kind && widgets::split_name(w).1 == *n));
-                        let title = if on { format!("{}  \u{2022}", kind.title()) } else { kind.title() };
-                        menu_submenu(sub, ms, &title);
-                    }
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-                    menu_item(sub, base + RM_LABELS, &t("menu.labels"), rc.map_or(true, |r| r.labels));
-                    menu_item(sub, base + RM_EDIT_LABEL, &t("menu.edit_label"), false);
-                    menu_item(sub, base + RM_EDIT_TOKEN, &t("menu.edit_token"), false);
-                    menu_item(sub, base + RM_LEFT, &t("menu.move_left"), false);
-                    menu_item(sub, base + RM_RIGHT, &t("menu.move_right"), false);
-                    let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-                    menu_item(sub, base + RM_FORGET, &t("menu.forget"), false);
-                }
-            }
-            let mut title = e.name.clone();
-            if !e.os.is_empty() {
-                title.push_str(&format!("  {} {}", e.os, e.arch));
-            }
-            if let Some((c, m)) = e.load {
-                title.push_str(&format!("  {:.0}% \u{00B7} {:.0}%", c * 100.0, m * 100.0));
-            }
-            if !e.state.is_empty() {
-                title.push_str(&format!("  ({})", e.state));
-            }
-            menu_submenu(rm, sub, &title);
-            if e.online {
-                if let Some(bmp) = menu::dot(Color::rgb(0x2E, 0xB8, 0x4F), dpi) {
-                    menu::set_item_bitmap(rm, (GetMenuItemCount(rm) - 1) as u32, bmp);
-                }
-            }
-        }
-        Some(rm)
-    }
-}
-
 unsafe fn menu_item(menu: HMENU, id: usize, text: &str, checked: bool) {
     let t = wide(text);
     let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -1987,7 +1518,7 @@ unsafe fn menu_color_item(menu: HMENU, id: usize, text: &str, checked: bool, col
     unsafe {
         menu_item(menu, id, text, checked);
         if let Some(bmp) = color.and_then(|c| menu::swatch(c, dpi)) {
-            let pos = GetMenuItemCount(menu) - 1;
+            let pos = GetMenuItemCount(Some(menu)) - 1;
             if pos >= 0 {
                 menu::set_item_bitmap(menu, pos as u32, bmp);
             }
@@ -2013,10 +1544,8 @@ unsafe fn menu_submenu_ex(menu: HMENU, sub: HMENU, text: &str, enabled: bool) {
 
 /// Settings menu: one submenu per module with a checkable entry per widget type.
 unsafe fn build_menu(st: &MenuState) -> Option<HMENU> {
-    let MenuState { cfg, hybrid, splittable, gpu_ok, npu_ok, battery_ok, update, remotes, dpi, vertical, light, .. } = st;
+    let MenuState { cfg, hybrid, splittable, gpu_ok, npu_ok, battery_ok, dpi, vertical, light, .. } = st;
     let (hybrid, splittable, gpu_ok, npu_ok, battery_ok, dpi, vertical, light) = (*hybrid, *splittable, *gpu_ok, *npu_ok, *battery_ok, *dpi, *vertical, *light);
-    let update = update.as_deref();
-    let remotes: &[RemoteEntry] = remotes;
     unsafe {
         let menu = CreatePopupMenu().ok()?;
         for (mi, kind) in widgets::MODULES.iter().enumerate() {
@@ -2079,11 +1608,6 @@ unsafe fn build_menu(st: &MenuState) -> Option<HMENU> {
                 kind.title().to_string()
             };
             menu_submenu_ex(menu, sub, &title, available);
-        }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        if let Some(rm) = remote_menu(cfg, remotes, dpi, vertical) {
-            let any = !cfg.remotes.is_empty();
-            menu_submenu(menu, rm, &if any { format!("{}  \u{2022}", t("menu.remote")) } else { t("menu.remote") });
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         // appearance and behaviour in one submenu
@@ -2199,10 +1723,6 @@ unsafe fn build_menu(st: &MenuState) -> Option<HMENU> {
         menu_item(menu, MENU_RELOAD, &t("menu.reload_config"), false);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         menu_item(menu, MENU_ABOUT, &t("menu.about"), false);
-        match update {
-            Some(v) => menu_item(menu, MENU_GET_UPDATE, &i18n::tf("menu.update_available", &[("v", v)]), false),
-            None => menu_item(menu, MENU_CHECK_UPDATE, &t("menu.check_updates"), false),
-        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         menu_item(menu, MENU_EXIT, &t("menu.exit"), false);
         Some(menu)
@@ -2218,67 +1738,6 @@ fn toggle(list: &mut Vec<String>, item: String) {
     }
 }
 
-fn open_url(url: &str) {
-    let verb = wide("open");
-    let u = wide(url);
-    unsafe {
-        ShellExecuteW(None, pcwstr(&verb), pcwstr(&u), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-    }
-}
-
-/// Once, from the second start while no other machine is connected: offer the page that tells
-/// how to put the agent on other computers.
-fn agent_hint(hidden: HWND) {
-    let ask = with_app(|app| {
-        let ask = !app.cfg.agent_hint_shown && app.cfg.remotes.is_empty();
-        if ask {
-            app.cfg.agent_hint_shown = true;
-            app.cfg.save();
-        }
-        ask
-    })
-    .unwrap_or(false);
-    if !ask {
-        return;
-    }
-    let title = wide(&t("dialog.agents_title"));
-    let text = wide(&t("dialog.agents_text"));
-    let r = unsafe { MessageBoxW(hidden, pcwstr(&text), pcwstr(&title), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) };
-    if r == IDYES {
-        open_url(AGENT_DOCS_URL);
-    }
-}
-
-/// A finished update check: remember a newer release for the menu; after a manual check also
-/// tell the user what was found.
-fn update_result(hidden: HWND, manual: bool) {
-    let Some(result) = update::take_result() else { return };
-    let current = about::VERSION;
-    let newer = match &result {
-        Ok(v) if update::is_newer(v, current) => Some(v.clone()),
-        _ => None,
-    };
-    match &result {
-        Ok(v) => log!("update check: latest {v}, running {current}"),
-        Err(e) => log!("update check failed: {e}"),
-    }
-    with_app(|app| app.update_available = newer.clone());
-    if !manual {
-        return;
-    }
-    let title = wide(&t("update.title"));
-    let (text, style) = match (&result, &newer) {
-        (Ok(_), Some(v)) => (i18n::tf("update.available", &[("v", v), ("cur", current)]), MB_YESNO | MB_ICONQUESTION),
-        (Ok(_), None) => (i18n::tf("update.latest", &[("v", current)]), MB_OK | MB_ICONINFORMATION),
-        (Err(e), _) => (i18n::tf("update.failed", &[("err", e)]), MB_OK | MB_ICONERROR),
-    };
-    let text_w = wide(&text);
-    let r = unsafe { MessageBoxW(hidden, pcwstr(&text_w), pcwstr(&title), style | MB_TOPMOST) };
-    if newer.is_some() && r == IDYES {
-        open_url(update::RELEASES_URL);
-    }
-}
-
 /// Everything the menu builder needs, snapshotted from the app so no borrow is held while
 /// the menu runs its modal loop.
 struct MenuState {
@@ -2289,8 +1748,6 @@ struct MenuState {
     gpu_ok: bool,
     npu_ok: bool,
     battery_ok: bool,
-    update: Option<String>,
-    remotes: Vec<RemoteEntry>,
     displays: Vec<taskbar::DisplayTaskbar>,
     dpi: u32,
     /// the taskbar is docked at a side: the vertical-layout items are shown
@@ -2302,13 +1759,11 @@ struct MenuState {
     align: TRACK_POPUP_MENU_FLAGS,
 }
 
-/// Snapshot for the menu. `fresh` re-reads the remote list; a refresh while the menu is open
-/// keeps the list the open menu was built from so the ids stay valid.
+/// Keep display IDs stable while the menu stays open.
 fn menu_state(fresh: bool) -> Option<MenuState> {
     with_app(|app| {
-        let remotes = if fresh { app.remote_entries() } else { app.menu_remote.clone() };
-        app.menu_remote = remotes.clone();
         if fresh { app.menu_displays = taskbar::displays(); }
+        let (anchor, align) = app.menu_anchor();
         MenuState {
             hidden: app.hidden,
             cfg: app.cfg.clone(),
@@ -2317,14 +1772,12 @@ fn menu_state(fresh: bool) -> Option<MenuState> {
             gpu_ok: app.metrics.gpu_available,
             npu_ok: app.metrics.npu_available,
             battery_ok: app.metrics.battery_available,
-            update: app.update_available.clone(),
-            remotes,
             displays: app.menu_displays.clone(),
             dpi: app.taskbar.as_ref().map(|t| t.dpi()).or_else(|| util::dpi_for_window(app.hidden)).unwrap_or(96),
-            vertical: app.taskbar.as_ref().map_or(false, |t| t.vertical()),
-            light: app.strip_light(),
-            anchor: app.menu_anchor().0,
-            align: app.menu_anchor().1,
+            vertical: app.taskbar.as_ref().is_some_and(Taskbar::vertical),
+            light: app.is_light(),
+            anchor,
+            align,
         }
     })
 }
@@ -2333,11 +1786,8 @@ fn menu_state(fresh: bool) -> Option<MenuState> {
 fn menu_sticky(id: u32) -> bool {
     let id = id as usize;
     match id {
-        MENU_EXIT | MENU_CONFIG | MENU_RELOAD | MENU_TASKMGR | MENU_ABOUT | MENU_CHECK_UPDATE | MENU_GET_UPDATE | MENU_REMOTE_ADD | MENU_REMOTE_INSTALL => false,
-        // the Display entries (not the whole range up to the remote machines: the style menu
-        // at MENU_STYLE_BASE stays open like the other settings)
-        c if (MENU_DISPLAY_BASE..MENU_DISPLAY_BASE + 100).contains(&c) => false,
-        c if c >= MENU_REMOTE_BASE => !matches!((c - MENU_REMOTE_BASE) % MENU_REMOTE_STRIDE, RM_CONNECT | RM_FORGET | RM_EDIT_LABEL | RM_EDIT_TOKEN),
+        MENU_EXIT | MENU_CONFIG | MENU_RELOAD | MENU_TASKMGR | MENU_ABOUT => false,
+        c if (MENU_DISPLAY_BASE..MENU_STYLE_BASE).contains(&c) => false,
         _ => true,
     }
 }
@@ -2347,281 +1797,83 @@ fn menu_rebuild() -> Option<HMENU> {
     unsafe { build_menu(&st) }
 }
 
+#[cfg(test)]
+#[test]
+fn local_context_menu() {
+    fn collect(menu: HMENU, titles: &mut Vec<String>) {
+        unsafe {
+            for i in 0..GetMenuItemCount(Some(menu)) {
+                let mut buf = [0u16; 256];
+                let n = GetMenuStringW(menu, i as u32, Some(&mut buf), MF_BYPOSITION);
+                if n > 0 {
+                    titles.push(String::from_utf16_lossy(&buf[..n as usize]));
+                }
+                let sub = GetSubMenu(menu, i);
+                if !sub.is_invalid() {
+                    collect(sub, titles);
+                }
+            }
+        }
+    }
+
+    let mut st = MenuState {
+        hidden: HWND::default(), cfg: Config::default(), hybrid: true, splittable: true,
+        gpu_ok: true, npu_ok: true, battery_ok: true, displays: Vec::new(), dpi: 96,
+        vertical: true, light: false, anchor: POINT::default(), align: TPM_LEFTALIGN,
+    };
+    for lang in ["zh", "en"] {
+        i18n::set_language(lang);
+        let menu = unsafe { build_menu(&st).unwrap() };
+        let mut titles = Vec::new();
+        collect(menu, &mut titles);
+        let order = unsafe { GetMenuState(menu, MENU_NET_UPLOAD_FIRST as u32, MF_BYCOMMAND) };
+        let taskmgr = unsafe { GetMenuState(menu, MENU_TASKMGR as u32, MF_BYCOMMAND) };
+        unsafe { let _ = DestroyMenu(menu); }
+        menu::free_bitmaps();
+        assert_ne!(order, u32::MAX);
+        assert_eq!(order & MF_CHECKED.0 != 0, st.cfg.net_upload_first);
+        assert_eq!(taskmgr & (MF_DISABLED.0 | MF_GRAYED.0), 0);
+        st.cfg.net_upload_first = !st.cfg.net_upload_first;
+        for key in ["menu.settings", "menu.update_interval", "menu.speed_units", "menu.upload_first", "menu.task_manager", "menu.about"] {
+            assert!(titles.contains(&t(key)), "{key}");
+        }
+        let text = titles.join("\n").to_lowercase();
+        for removed in ["remote", "agent", "check for updates", "check updates", "dns", "ping", "远程", "检查更新", "共享本机"] {
+            assert!(!text.contains(removed), "{removed}");
+        }
+    }
+}
+
 fn menu_command(cmd: u32) {
     match cmd as usize {
         0 => {}
         MENU_EXIT => unsafe { PostQuitMessage(0) },
         MENU_TASKMGR => open_taskmgr(),
         MENU_CONFIG => {
-            let verb = wide("open");
             let path = wide(&Config::path().to_string_lossy());
             unsafe {
-                ShellExecuteW(None, pcwstr(&verb), pcwstr(&path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                ShellExecuteW(None, w!("open"), pcwstr(&path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
             }
         }
         MENU_ABOUT => {
             with_app(|app| {
                 app.popup.hide("about");
-                let theme = app.popup_theme();
-                let light = app.is_light();
-                app.about.show(&theme, light);
+                let theme = app.theme();
+                app.about.show(&theme, theme.light);
             });
         }
         MENU_RELOAD => {
             with_app(|app| app.reload());
         }
-        MENU_CHECK_UPDATE => {
-            if let Some(hidden) = with_app(|app| app.hidden) {
-                update::check_async(hidden, true);
-            }
-        }
-        MENU_GET_UPDATE => open_url(update::RELEASES_URL),
         MENU_AUTOSTART => {
             let enable = !util::autostart_enabled();
             if !util::set_autostart(enable) {
                 log!("autostart change failed");
             }
         }
-        // the dialogs run their own message loop: outside `with_app`, so the strip keeps ticking
-        MENU_REMOTE_ADD => add_remote_by_address(),
-        MENU_REMOTE_INSTALL => open_url(AGENT_DOCS_URL),
-        c if c >= MENU_REMOTE_BASE && (c - MENU_REMOTE_BASE) % MENU_REMOTE_STRIDE == RM_EDIT_LABEL => {
-            edit_remote_label((c - MENU_REMOTE_BASE) / MENU_REMOTE_STRIDE);
-        }
-        c if c >= MENU_REMOTE_BASE && (c - MENU_REMOTE_BASE) % MENU_REMOTE_STRIDE == RM_EDIT_TOKEN => {
-            remote_token((c - MENU_REMOTE_BASE) / MENU_REMOTE_STRIDE);
-        }
-        // a machine only heard so far: its token first (the installer gives agents one)
-        c if c >= MENU_REMOTE_BASE
-            && (c - MENU_REMOTE_BASE) % MENU_REMOTE_STRIDE == RM_CONNECT
-            && with_app(|app| app.menu_remote.get((c - MENU_REMOTE_BASE) / MENU_REMOTE_STRIDE).map_or(false, |e| e.key.is_none())).unwrap_or(false) =>
-        {
-            remote_token((c - MENU_REMOTE_BASE) / MENU_REMOTE_STRIDE);
-        }
         other => {
             with_app(|app| app.apply_menu(other));
         }
-    }
-}
-
-/// Longest label the dialog accepts.
-const LABEL_MAX: usize = widgets::LABEL_MAX;
-
-use remote::default_label;
-
-/// Where a dialog opened from the menu goes: the strip's DPI and the point just above the strip,
-/// under the pointer.
-fn dialog_anchor(app: &App) -> (u32, POINT) {
-    let dpi = app.taskbar.as_ref().map(|t| t.dpi()).unwrap_or(96);
-    let mut pt = POINT::default();
-    let mut bar = RECT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut pt);
-        let _ = GetWindowRect(app.bar, &mut bar);
-    }
-    (dpi, POINT { x: pt.x, y: bar.top.min(pt.y) })
-}
-
-/// Longest address and token the Add by address dialog takes.
-const ADDRESS_MAX: usize = 270;
-const TOKEN_MAX: usize = 200;
-
-/// Add a machine by its address, for agents whose beacons do not reach this PC (another
-/// subnet, a VPN, a cloud VM): ask for the address, then for its token. The machine is
-/// connected at once with a CPU history and a memory percentage; its id and name come with the
-/// agent's first answer (see `Remotes::poll`).
-fn add_remote_by_address() {
-    let Some((dpi, above)) = with_app(|app| {
-        app.popup.hide("add remote");
-        dialog_anchor(app)
-    }) else {
-        return;
-    };
-    let mut typed = String::new();
-    let address = loop {
-        let text = input::prompt(&t("dialog.address_title"), &t("dialog.address_prompt"), &typed, ADDRESS_MAX, dpi, above, &t("dialog.ok"), &t("dialog.cancel"));
-        let Some(text) = text else { return };
-        if let Some(a) = remote::normalize_address(&text) {
-            break a;
-        }
-        if text.trim().is_empty() {
-            return;
-        }
-        // not an address: ask again with what was typed
-        typed = text;
-    };
-    let caption = tf("dialog.token_title", &[("address", &address)]);
-    let Some(token) = input::prompt(&caption, &t("dialog.token_prompt"), "", TOKEN_MAX, dpi, above, &t("dialog.ok"), &t("dialog.cancel")) else {
-        return;
-    };
-    let token = token.trim().to_string();
-    with_app(|app| {
-        let existing = app.cfg.remotes.iter().find(|(_, rc)| rc.address.eq_ignore_ascii_case(&address)).map(|(k, _)| k.clone());
-        match existing {
-            // already in the list: connect it with the token given
-            Some(key) => {
-                if let Some(rc) = app.cfg.remotes.get_mut(&key) {
-                    rc.enabled = true;
-                    rc.token = token;
-                }
-            }
-            None => {
-                let host = remote::address_host(&address).to_string();
-                let key = remote::key_for(&host, &app.cfg.remotes);
-                let label = default_label(&host);
-                app.cfg.remotes.insert(key.clone(), config::RemoteCfg { name: host, address, enabled: true, label, token, ..Default::default() });
-                widgets::toggle_widget(&mut app.cfg.widgets, &format!("{key}/cpu_line"));
-                widgets::toggle_widget(&mut app.cfg.widgets, &format!("{key}/mem"));
-            }
-        }
-        app.cfg.save();
-        app.render();
-    });
-}
-
-/// Ask for the token of the machine in entry `entry` of the Remote submenu: for a machine only
-/// heard so far, then it is connected with it; for a configured one, a new token (the current
-/// one in the box) that the link takes at once. Empty = the agent has no token.
-fn remote_token(entry: usize) {
-    let Some((e, current, dpi, above)) = with_app(|app| {
-        app.popup.hide("token");
-        let e = app.menu_remote.get(entry)?.clone();
-        let current = e.key.as_ref().and_then(|k| app.cfg.remotes.get(k)).map(|rc| rc.token.clone()).unwrap_or_default();
-        let (dpi, above) = dialog_anchor(app);
-        Some((e, current, dpi, above))
-    })
-    .flatten() else {
-        return;
-    };
-    let caption = tf("dialog.token_title", &[("address", &e.name)]);
-    let Some(token) = input::prompt(&caption, &t("dialog.token_prompt"), &current, TOKEN_MAX, dpi, above, &t("dialog.ok"), &t("dialog.cancel")) else {
-        return;
-    };
-    let token = token.trim().to_string();
-    with_app(|app| {
-        match &e.key {
-            Some(key) => {
-                if let Some(rc) = app.cfg.remotes.get_mut(key) {
-                    rc.token = token;
-                    rc.enabled = true;
-                }
-            }
-            None => {
-                // first connection: a config entry named after the machine, with the two charts
-                // every agent can feed
-                let key = remote::key_for(&e.name, &app.cfg.remotes);
-                let label = default_label(&e.name);
-                app.cfg.remotes.insert(key.clone(), config::RemoteCfg { id: e.id.clone(), name: e.name.clone(), address: e.address.clone(), enabled: true, label, token, ..Default::default() });
-                widgets::toggle_widget(&mut app.cfg.widgets, &format!("{key}/cpu_line"));
-                widgets::toggle_widget(&mut app.cfg.widgets, &format!("{key}/mem"));
-            }
-        }
-        app.cfg.save();
-        app.render();
-    });
-}
-
-/// Ask for a new label for the machine in entry `entry` of the Remote submenu; an empty answer
-/// brings back the default one.
-fn edit_remote_label(entry: usize) {
-    // the dialog's own background: the preview draws on it with matching colours
-    let window = unsafe { windows::Win32::Graphics::Gdi::GetSysColor(windows::Win32::Graphics::Gdi::COLOR_WINDOW) };
-    let bg = Color::rgb((window & 0xFF) as u8, ((window >> 8) & 0xFF) as u8, ((window >> 16) & 0xFF) as u8);
-    let light = bg.r as u32 + bg.g as u32 + bg.b as u32 > 3 * 128;
-    // the machine, its label, whether labels show, and the strip's theme for this machine
-    let Some((key, name, current, shown, theme, dpi, above)) = with_app(|app| {
-        app.popup.hide("label");
-        let key = app.menu_remote.get(entry)?.key.clone()?;
-        let rc = app.cfg.remotes.get(&key)?;
-        let current = if rc.label.is_empty() { default_label(&rc.name) } else { rc.label.clone() };
-        let theme = remote_theme(&app.cfg, &app.theme_for(light), &key);
-        let (dpi, above) = dialog_anchor(app);
-        Some((key, rc.name.clone(), current, rc.labels, theme, dpi, above))
-    })
-    .flatten() else {
-        return;
-    };
-    let fallback = default_label(&name);
-    // CPU, memory and GPU charts as on the strip with the label typed, fed with made-up data
-    // that drifts calmly
-    let mut sim = PreviewSim::new();
-    let preview: input::PreviewFn = Box::new(move |c: &mut Canvas, w: i32, h: i32, text: &str, show: bool, advance: bool| {
-        if advance {
-            sim.step();
-        }
-        c.resize(w.max(1), h.max(1));
-        c.clear();
-        c.fill_rect(0, 0, w, h, bg);
-        let mut t = theme.clone();
-        let text = text.trim();
-        t.label = Some(if text.is_empty() { fallback.clone() } else { text.chars().take(LABEL_MAX).collect() });
-        t.labels = show;
-        let charts = [widgets::Line(Kind::Cpu), widgets::Line(Kind::Mem), widgets::Line(Kind::Gpu)];
-        let gap = t.s(6.0);
-        let total: i32 = charts.iter().map(|wd| wd.width(c, &t, &sim.data)).sum::<i32>() + gap * (charts.len() as i32 - 1);
-        let mut x = ((w - total) / 2).max(0);
-        for wd in &charts {
-            wd.draw(c, x, (h - t.inner_h) / 2, &t, &sim.data);
-            x += wd.width(c, &t, &sim.data) + gap;
-        }
-    });
-    let caption = tf("dialog.label_title", &[("name", &name)]);
-    let extras = input::Extras { check: Some((t("menu.labels"), shown)), preview: Some(preview) };
-    let Some((text, show)) = input::prompt_ex(&caption, &t("dialog.label_prompt"), &current, LABEL_MAX, dpi, above, &t("dialog.ok"), &t("dialog.cancel"), extras) else {
-        return;
-    };
-    with_app(|app| {
-        if let Some(rc) = app.cfg.remotes.get_mut(&key) {
-            let text = text.trim();
-            rc.label = if text.is_empty() { default_label(&rc.name) } else { text.chars().take(LABEL_MAX).collect() };
-            rc.labels = show;
-        }
-        app.cfg.save();
-        app.render();
-    });
-}
-
-/// Made-up load for the label preview: CPU, memory and GPU each wander a little per step
-/// (memory least), never jumping across the scale.
-struct PreviewSim {
-    data: metrics::MetricsData,
-    seed: u64,
-    cpu: f32,
-    mem: f32,
-    gpu: f32,
-}
-
-impl PreviewSim {
-    fn new() -> Self {
-        let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0x9E37_79B9, |d| d.as_nanos() as u64) | 1;
-        let mut s = PreviewSim { data: Default::default(), seed, cpu: 0.25, mem: 0.55, gpu: 0.15 };
-        // a full chart from the start
-        for _ in 0..90 {
-            s.step();
-        }
-        s
-    }
-
-    /// 0..1 from a xorshift
-    fn rand(&mut self) -> f32 {
-        self.seed ^= self.seed << 13;
-        self.seed ^= self.seed >> 7;
-        self.seed ^= self.seed << 17;
-        (self.seed >> 40) as f32 / (1u64 << 24) as f32
-    }
-
-    fn step(&mut self) {
-        let (a, b, c) = (self.rand(), self.rand(), self.rand());
-        self.cpu = (self.cpu + (a - 0.5) * 0.10).clamp(0.05, 0.85);
-        self.mem = (self.mem + (b - 0.5) * 0.02).clamp(0.35, 0.75);
-        self.gpu = (self.gpu + (c - 0.5) * 0.07).clamp(0.02, 0.70);
-        let d = &mut self.data;
-        d.cpu_total = self.cpu;
-        d.mem.pct = self.mem;
-        d.gpu = Some(self.gpu);
-        metrics::push(&mut d.cpu_history, self.cpu);
-        metrics::push(&mut d.mem_history, self.mem);
-        metrics::push(&mut d.gpu_history, self.gpu);
     }
 }
 
@@ -2634,7 +1886,7 @@ fn show_menu() {
         };
         let _ = SetForegroundWindow(st.hidden);
         let r = menu::track(st.hidden, menu, st.anchor, st.align, menu_sticky, menu_command, menu_rebuild);
-        let _ = PostMessageW(st.hidden, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(st.hidden), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         menu::free_bitmaps();
         r
@@ -2642,200 +1894,13 @@ fn show_menu() {
     menu_command(cmd);
 }
 
-/// longest ping target accepted (a DNS name is at most 253 characters, a label 63)
-const PING_HOST_MAX: usize = 63;
-/// longest text in one custom DNS field
-const DNS_FIELD_MAX: usize = 100;
-/// posted by the DNS thread when the elevated command is done (wparam = exit code)
-const WM_APP_DNS_DONE: u32 = WM_APP + 0x78;
-
-/// A host name or an IPv4 / IPv6 address, as far as its characters go; empty switches ping off.
-fn ping_host_ok(s: &str) -> bool {
-    s.is_empty() || (s.len() <= PING_HOST_MAX && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '%' | '_')))
-}
-
 impl App {
-    /// A new ping target (slot 0 or 1) from the network popup's field: checked, saved and used
-    /// at once. False (and nothing changed) when it is not a host name or address.
-    fn apply_ping_host(&mut self, slot: u8, text: &str) -> bool {
-        let host = text.trim().to_string();
-        if !ping_host_ok(&host) {
-            log!("ping host rejected: {host:?}");
-            return false;
-        }
-        // the popup is open: probe the new target right away
-        if slot == 0 {
-            self.cfg.ping_host = host.clone();
-            self.ping.set(true, &host);
-            self.metrics.net_ping_host = host.clone();
-            self.metrics.net_latency = None;
-            self.metrics.net_jitter = None;
-        } else {
-            self.cfg.ping_host2 = host.clone();
-            self.ping2.set(true, &host);
-            self.metrics.net_ping_host2 = host.clone();
-            self.metrics.net_latency2 = None;
-            self.metrics.net_jitter2 = None;
-        }
-        self.cfg.save();
-        log!("ping host {} -> {host:?}", slot + 1);
-        true
-    }
-
-    /// Save the user's own DNS servers from the popup fields; None when one is not an IP
-    /// address. Empty clears them.
-    fn save_dns_custom(&mut self, text: &str) -> Option<Vec<std::net::IpAddr>> {
-        let list = if text.trim().is_empty() { Vec::new() } else { metrics::dns::parse_servers(text)? };
-        self.cfg.dns_custom = list.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ");
-        self.cfg.save();
-        self.metrics.dns_custom = self.cfg.dns_custom.clone();
-        log!("dns: custom servers saved: {:?}", self.cfg.dns_custom);
-        Some(list)
-    }
-
-    /// Enter in the DNS fields: save, then apply (one UAC prompt) when there is anything to set.
-    fn apply_dns_custom(&mut self, text: &str) -> bool {
-        let Some(list) = self.save_dns_custom(text) else {
-            log!("dns: custom servers rejected: {text:?}");
-            return false;
-        };
-        if !list.is_empty() {
-            self.apply_dns(Some(list));
-        }
-        true
-    }
-
-    /// A click outside the open edit: keep what was typed. Ping targets are saved and used when
-    /// valid; DNS servers are saved without being applied (no surprise UAC prompt).
-    fn edit_blur(&mut self) {
-        let Some((slot, text)) = self.popup.edit.as_ref().map(|e| (e.slot, e.texts().join(", "))) else { return };
-        if slot == 2 {
-            if self.save_dns_custom(&text).is_none() {
-                log!("dns: custom servers not saved (not IP addresses): {text:?}");
-            }
-        } else {
-            let current = if slot == 0 { &self.cfg.ping_host } else { &self.cfg.ping_host2 };
-            if text != *current {
-                self.apply_ping_host(slot, &text);
-            }
-        }
-        self.popup.end_edit();
-    }
-
-    /// Set the DNS servers of the active interface (None = automatic) through one elevated
-    /// PowerShell command; a thread waits for it and posts WM_APP_DNS_DONE.
-    fn apply_dns(&mut self, servers: Option<Vec<std::net::IpAddr>>) {
-        let alias = self.metrics.dns.as_ref().map(|d| d.alias.clone()).unwrap_or_else(|| self.metrics.net_iface.clone());
-        let Some(cmd) = metrics::dns::command(&alias, servers.as_deref()) else {
-            log!("dns: no usable interface ({alias:?})");
-            return;
-        };
-        log!("dns: {alias} -> {}", servers.as_ref().map_or("automatic".to_string(), |l| l.iter().map(|s| s.to_string()).collect::<Vec<_>>().join(", ")));
-        let Some(process) = metrics::dns::run_elevated(&cmd) else {
-            return;
-        };
-        self.metrics.dns_busy = true;
-        let hidden = self.hidden.0 as isize;
-        let _ = std::thread::Builder::new().name("dns".into()).spawn(move || {
-            let code = metrics::dns::wait_exit(process);
-            unsafe {
-                let _ = PostMessageW(HWND(hidden as *mut _), WM_APP_DNS_DONE, WPARAM(code as usize), LPARAM(0));
-            }
-        });
-    }
-
-    /// A key while a text field of the network popup is being edited.
-    fn edit_key(&mut self, vk: u32) {
-        use textfield::KeyResult;
-        let ctrl = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } < 0;
-        let r = match self.popup.edit.as_mut() {
-            None => return,
-            // Tab / Shift+Tab: the other field
-            Some(e) if vk == 0x09 => {
-                if e.fields.len() < 2 {
-                    return;
-                }
-                let back = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) } < 0;
-                let n = e.fields.len();
-                let next = if back { (e.focus + n - 1) % n } else { (e.focus + 1) % n };
-                e.focus_on(next);
-                KeyResult::Changed
-            }
-            // Ctrl+V: paste the clipboard's first line
-            Some(e) if vk == 0x56 && ctrl => match util::get_clipboard() {
-                Some(text) => e.field().paste(&text),
-                None => KeyResult::Ignored,
-            },
-            Some(e) => e.field().key(vk, ctrl),
-        };
-        match r {
-            KeyResult::Ignored => return,
-            KeyResult::Changed => self.popup.edit_touched(),
-            KeyResult::Cancel => self.popup.end_edit(),
-            KeyResult::Commit(_) => {
-                let slot = self.popup.edit.as_ref().map_or(0, |e| e.slot);
-                let text = self.popup.edit.as_ref().map(|e| e.texts().join(", ")).unwrap_or_default();
-                let ok = if slot == 2 { self.apply_dns_custom(&text) } else { self.apply_ping_host(slot, &text) };
-                if ok {
-                    self.popup.end_edit();
-                } else if let Some(e) = self.popup.edit.as_mut() {
-                    e.error = true;
-                    e.since = std::time::Instant::now();
-                }
-            }
-        }
-        self.render_popup(false);
-    }
-
-    /// Apply a settings change from the context menu, persist it and redraw.
     /// A click on a toggling row in the popup: flip the item in the config, save, re-render.
     fn popup_action(&mut self, action: popup::Action) {
         match &action {
             popup::Action::OpenUri(uri) => {
                 self.popup.hide("open settings");
                 util::open_uri(uri);
-                return;
-            }
-            popup::Action::EditPingHost(slot) => {
-                // edited in place: the block becomes a text field
-                if self.popup.edit.is_none() {
-                    let (texts, max) = match slot {
-                        0 => (vec![self.cfg.ping_host.clone()], PING_HOST_MAX),
-                        1 => (vec![self.cfg.ping_host2.clone()], PING_HOST_MAX),
-                        // custom DNS: preferred and alternate server, from the saved list
-                        _ => {
-                            let mut list: Vec<String> = self.cfg.dns_custom.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-                            list.resize(2, String::new());
-                            (list, DNS_FIELD_MAX)
-                        }
-                    };
-                    self.popup.start_edit(*slot, &texts, max);
-                    self.render_popup(false);
-                }
-                return;
-            }
-            popup::Action::EditFocus(i) => {
-                if let Some(e) = self.popup.edit.as_mut() {
-                    e.focus_on(*i as usize);
-                }
-                self.popup.edit_touched();
-                self.render_popup(false);
-                return;
-            }
-            popup::Action::DnsCustom => {
-                match metrics::dns::parse_servers(&self.cfg.dns_custom) {
-                    Some(list) => self.apply_dns(Some(list)),
-                    None => self.popup.start_edit(2, &[String::new(), String::new()], DNS_FIELD_MAX),
-                }
-                self.render_popup(false);
-                return;
-            }
-            popup::Action::Dns(i) => {
-                let servers = if *i < 0 { None } else { metrics::dns::PRESETS.get(*i as usize).map(|p| p.servers.iter().filter_map(|s| s.parse().ok()).collect()) };
-                if *i < 0 || servers.is_some() {
-                    self.apply_dns(servers);
-                    self.render_popup(false);
-                }
                 return;
             }
             popup::Action::KeepAwake(on) => {
@@ -2853,10 +1918,8 @@ impl App {
             }
             popup::Action::Track => {
                 // a click on a history chart: the charts in their own window, the popup steps back
-                if self.popup.source.is_none() {
-                    self.popup.hide("charts");
-                    self.show_charts();
-                }
+                self.popup.hide("charts");
+                self.show_charts();
                 return;
             }
             popup::Action::BatteryRange(hours) => {
@@ -2867,7 +1930,7 @@ impl App {
                 return;
             }
             popup::Action::Copy(text) => {
-                if util::set_clipboard(text) {
+                if util::set_clipboard(self.popup.hwnd, text) {
                     self.popup.flash_copied(text);
                     self.render_popup(false);
                 } else {
@@ -2922,20 +1985,14 @@ impl App {
                 return;
             }
             popup::Action::ToggleRow(key) => {
-                // a row of a "More" fold moves between the folded and the open view, for the
-                // machine the popup shows
-                if let Some((rows, _)) = self.popup_row_prefs() {
-                    toggle(rows, key.clone());
-                    self.cfg.save();
-                }
+                toggle(&mut self.cfg.popup_rows, key.clone());
+                self.cfg.save();
                 self.render_popup(false);
                 return;
             }
             popup::Action::MoveRows(order) => {
-                if let Some((_, o)) = self.popup_row_prefs() {
-                    *o = order.clone();
-                    self.cfg.save();
-                }
+                self.cfg.popup_order.clone_from(order);
+                self.cfg.save();
                 self.render_popup(false);
                 return;
             }
@@ -2967,10 +2024,6 @@ impl App {
             }
             _ => {}
         }
-        if let Some(key) = self.popup.source.clone() {
-            self.remote_popup_action(&key, action);
-            return;
-        }
         // at least one interface / disk must stay on, otherwise the widget shows nothing
         match action {
             popup::Action::ToggleNet(alias) => {
@@ -2993,182 +2046,16 @@ impl App {
             }
             popup::Action::SelectGpu(name) => {
                 // the chosen adapter alone: the popup, the load and the widget follow it
-                // an external card that is away now stays as it was
-                let here: Vec<String> = self.metrics.gpu_adapters.iter().map(|a| a.name.clone()).collect();
-                self.cfg.gpu_disabled.retain(|n| !here.contains(n));
-                self.cfg.gpu_disabled.extend(here.into_iter().filter(|n| *n != name));
+                // Keep preferences for external adapters that are currently unplugged.
+                let here = &self.metrics.gpu_adapters;
+                self.cfg.gpu_disabled.retain(|n| !here.iter().any(|a| a.name == *n));
+                self.cfg.gpu_disabled.extend(here.iter().filter(|a| a.name != name).map(|a| a.name.clone()));
                 self.metrics.set_gpu_disabled(&self.cfg.gpu_disabled);
             }
             _ => return,
         }
         self.cfg.save();
         self.render_popup(false);
-    }
-
-    /// The same toggles for a remote machine, kept in its `[remotes.<key>]` section.
-    fn remote_popup_action(&mut self, key: &str, action: popup::Action) {
-        let Some(a) = self.remotes.agents.get(key) else { return };
-        let Some(rc) = self.cfg.remotes.get_mut(key) else { return };
-        match action {
-            popup::Action::ToggleNet(alias) => {
-                let last = a.data.net_ifaces.iter().filter(|i| i.enabled).count() <= 1 && a.data.net_ifaces.iter().any(|i| i.enabled && i.alias == alias);
-                if last {
-                    return;
-                }
-                toggle(&mut rc.net_disabled, alias);
-            }
-            popup::Action::ToggleDisk(model) => {
-                let last = a.data.disks.iter().filter(|d| d.enabled).count() <= 1 && a.data.disks.iter().any(|d| d.enabled && d.model == model);
-                if last {
-                    return;
-                }
-                toggle(&mut rc.disks_disabled, model);
-            }
-            _ => return,
-        }
-        let (net, disks) = (rc.net_disabled.clone(), rc.disks_disabled.clone());
-        self.remotes.set_disabled(key, &net, &disks);
-        self.cfg.save();
-        self.render_popup(false);
-    }
-
-    /// Lines of the Remote submenu: configured machines first, then the ones only heard.
-    fn remote_entries(&self) -> Vec<RemoteEntry> {
-        let seen = self.remotes.seen();
-        let mut out = Vec::new();
-        for (key, rc) in &self.cfg.remotes {
-            let s = seen.iter().find(|s| s.beacon.id == rc.id);
-            let agent = self.remotes.agents.get(key);
-            let (os, arch) = match agent.and_then(|a| a.info.as_ref()) {
-                Some(i) => (i.os.clone(), i.arch.clone()),
-                None => s.map(|s| (s.beacon.os.clone(), s.beacon.arch.clone())).unwrap_or_default(),
-            };
-            out.push(RemoteEntry {
-                key: Some(key.clone()),
-                id: rc.id.clone(),
-                name: if rc.name.is_empty() { key.clone() } else { rc.name.clone() },
-                os,
-                arch,
-                address: rc.address.clone(),
-                enabled: rc.enabled,
-                state: if rc.enabled { self.remotes.state_text(key) } else { String::new() },
-                online: rc.enabled && agent.map_or(false, |a| a.online),
-                load: s.map(|s| (s.beacon.cpu, s.beacon.mem)).or_else(|| agent.filter(|a| a.online).map(|a| (a.data.cpu_total, a.data.mem.pct))),
-                has: agent.and_then(|a| a.info.as_ref()).map(|i| i.has.clone()).unwrap_or_else(|| vec!["cpu".into(), "mem".into(), "net".into(), "disk".into()]),
-                hybrid: agent.map_or(false, |a| a.data.cpu_hybrid()),
-                splittable: agent.map_or(false, |a| a.data.cpu_breaks().iter().any(|b| *b)),
-            });
-        }
-        for s in &seen {
-            // configured ones are listed above; our own share beacon is not a remote machine
-            if self.cfg.remotes.values().any(|rc| rc.id == s.beacon.id) || (!self.cfg.share_id.is_empty() && s.beacon.id == self.cfg.share_id) {
-                continue;
-            }
-            out.push(RemoteEntry {
-                key: None,
-                id: s.beacon.id.clone(),
-                name: s.beacon.name.clone(),
-                os: s.beacon.os.clone(),
-                arch: s.beacon.arch.clone(),
-                address: s.addr.to_string(),
-                enabled: false,
-                state: t("remote.found"),
-                online: false,
-                load: Some((s.beacon.cpu, s.beacon.mem)),
-                has: Vec::new(),
-                hybrid: false,
-                splittable: false,
-            });
-        }
-        out
-    }
-
-    /// A command from an agent's block of the Remote submenu.
-    fn apply_remote(&mut self, entry: usize, item: usize) {
-        let Some(e) = self.menu_remote.get(entry).cloned() else { return };
-        match (e.key.clone(), item) {
-            (None, RM_CONNECT) => {
-                // first connection: a config entry named after the machine
-                let key = remote::key_for(&e.name, &self.cfg.remotes);
-                let label = default_label(&e.name);
-                self.cfg.remotes.insert(
-                    key.clone(),
-                    config::RemoteCfg { id: e.id.clone(), name: e.name.clone(), address: e.address.clone(), enabled: true, label, ..Default::default() },
-                );
-                // start with the two charts every agent can feed
-                widgets::toggle_widget(&mut self.cfg.widgets, &format!("{key}/cpu_line"));
-                widgets::toggle_widget(&mut self.cfg.widgets, &format!("{key}/mem"));
-            }
-            (None, _) => return,
-            (Some(key), RM_CONNECT) => {
-                if let Some(rc) = self.cfg.remotes.get_mut(&key) {
-                    rc.enabled = !rc.enabled;
-                }
-            }
-            (Some(key), RM_FORGET) => {
-                self.cfg.remotes.remove(&key);
-                self.cfg.widgets.retain(|w| widgets::split_name(w).0 != key);
-                if self.popup.source.as_deref() == Some(key.as_str()) {
-                    self.popup.hide("forget");
-                }
-            }
-            (Some(key), v) if (RM_BATTERY_VIEW..RM_BATTERY_VIEW + widgets::BatteryView::ALL.len()).contains(&v) => {
-                if let Some(rc) = self.cfg.remotes.get_mut(&key) {
-                    rc.battery_view = widgets::BatteryView::ALL[v - RM_BATTERY_VIEW].1.into();
-                }
-            }
-            (Some(key), RM_LABELS) => {
-                if let Some(rc) = self.cfg.remotes.get_mut(&key) {
-                    rc.labels = !rc.labels;
-                }
-            }
-            (Some(key), RM_SPLIT_PE) => {
-                if let Some(rc) = self.cfg.remotes.get_mut(&key) {
-                    rc.split_pe = !rc.split_pe;
-                }
-            }
-            (Some(key), RM_GROUP_PE) => {
-                if let Some(rc) = self.cfg.remotes.get_mut(&key) {
-                    rc.group_pe = !rc.group_pe;
-                    let on = rc.group_pe;
-                    self.remotes.set_group_pe(&key, on);
-                }
-            }
-            (Some(key), i) if (RM_STRETCH..RM_STRETCH + widgets::CATALOG.len()).contains(&i) => {
-                toggle(&mut self.cfg.stretched, format!("{key}/{}", widgets::CATALOG[i - RM_STRETCH].1));
-            }
-            (Some(key), RM_LEFT) => widgets::move_source(&mut self.cfg.widgets, &key, -1),
-            (Some(key), RM_RIGHT) => widgets::move_source(&mut self.cfg.widgets, &key, 1),
-            (Some(key), i) if (RM_WIDGET..RM_WIDGET + widgets::CATALOG.len()).contains(&i) => {
-                widgets::toggle_widget(&mut self.cfg.widgets, &format!("{key}/{}", widgets::CATALOG[i - RM_WIDGET].1));
-            }
-            (Some(key), i) if (RM_COLOR..RM_COLOR + widgets::MODULES.len() * RM_COLOR_STRIDE).contains(&i) => {
-                let mi = (i - RM_COLOR) / RM_COLOR_STRIDE;
-                let entry = (i - RM_COLOR) % RM_COLOR_STRIDE;
-                let value = if entry < COLOR_MODES.len() {
-                    COLOR_MODES[entry].0
-                } else {
-                    widgets::PALETTE.get(entry - COLOR_MODES.len()).map(|p| p.0).unwrap_or("accent")
-                };
-                if let Some(rc) = self.cfg.remotes.get_mut(&key) {
-                    let mk = module_key(widgets::MODULES[mi]).to_string();
-                    if value == "accent" {
-                        rc.colors.remove(&mk);
-                    } else {
-                        rc.colors.insert(mk, value.to_string());
-                    }
-                }
-            }
-            _ => return,
-        }
-        let keys = remote_keys(&self.cfg);
-        widgets::normalize(&mut self.cfg.widgets, &keys);
-        self.cfg.save();
-        self.widgets = widgets::build(&self.cfg.widgets);
-        if self.remotes.poll(&mut self.cfg) {
-            self.cfg.save();
-        }
-        self.tick();
     }
 
     fn apply_menu(&mut self, cmd: usize) {
@@ -3181,10 +2068,10 @@ impl App {
             MENU_SPLIT_PE => self.cfg.split_pe_cores = !self.cfg.split_pe_cores,
             MENU_NET_BYTES => self.cfg.net_unit = "bytes".into(),
             MENU_NET_BITS => self.cfg.net_unit = "bits".into(),
+            MENU_NET_UPLOAD_FIRST => self.cfg.net_upload_first = !self.cfg.net_upload_first,
             c if (MENU_BATTERY_VIEW_BASE..MENU_BATTERY_VIEW_BASE + widgets::BatteryView::ALL.len()).contains(&c) => {
                 self.cfg.battery_view = widgets::BatteryView::ALL[c - MENU_BATTERY_VIEW_BASE].1.into();
             }
-            MENU_NET_UPLOAD_FIRST => self.cfg.net_upload_first = !self.cfg.net_upload_first,
             MENU_TEMP_CELSIUS => self.cfg.temp_unit = "celsius".into(),
             MENU_TEMP_FAHRENHEIT => self.cfg.temp_unit = "fahrenheit".into(),
             MENU_ANIM_AUTO | MENU_ANIM_ON | MENU_ANIM_OFF => {
@@ -3224,7 +2111,7 @@ impl App {
             }
             c if (MENU_OUTLINE_BASE..MENU_OUTLINE_BASE + widgets::PALETTE.len()).contains(&c) => {
                 let value = if c == MENU_OUTLINE_BASE { String::new() } else { widgets::PALETTE[c - MENU_OUTLINE_BASE].0.to_string() };
-                if self.strip_light() {
+                if self.is_light() {
                     self.cfg.outline_light = value;
                 } else {
                     self.cfg.outline_dark = value;
@@ -3250,7 +2137,7 @@ impl App {
                 self.cfg.utilization_colors = false;
             }
             MENU_DISPLAY_BASE => self.cfg.monitor.clear(),
-            c if (MENU_DISPLAY_BASE + 1..MENU_REMOTE_BASE).contains(&c) => {
+            c if (MENU_DISPLAY_BASE + 1..MENU_STYLE_BASE).contains(&c) => {
                 let Some(display) = self.menu_displays.get(c - MENU_DISPLAY_BASE - 1) else { return };
                 self.cfg.monitor = display.id.clone();
             }
@@ -3282,26 +2169,13 @@ impl App {
             c if (MENU_WIDGET_BASE..MENU_WIDGET_BASE + widgets::CATALOG.len()).contains(&c) => {
                 widgets::toggle_widget(&mut self.cfg.widgets, widgets::CATALOG[c - MENU_WIDGET_BASE].1);
             }
-            MENU_REMOTE_DISCOVERY => {
-                self.cfg.discovery = !self.cfg.discovery;
-                let on = self.cfg.discovery;
-                self.remotes.set_discovery(on);
-            }
-            MENU_REMOTE_SHARE => {
-                self.cfg.share = !self.cfg.share;
-                self.apply_share();
-            }
-            c if c >= MENU_REMOTE_BASE => {
-                self.apply_remote((c - MENU_REMOTE_BASE) / MENU_REMOTE_STRIDE, (c - MENU_REMOTE_BASE) % MENU_REMOTE_STRIDE);
-                return;
-            }
             _ => return,
         }
         self.cfg.save();
         self.widgets = widgets::build(&self.cfg.widgets);
         if interval_changed {
             unsafe {
-                SetTimer(self.hidden, TIMER_ID, self.cfg.update_ms.max(250), None);
+                SetTimer(Some(self.hidden), TIMER_ID, self.cfg.update_ms.max(250), None);
             }
         }
         if self.cfg.position == "left" {

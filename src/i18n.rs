@@ -44,32 +44,38 @@ thread_local! {
     static CURRENT: RefCell<String> = RefCell::new(String::from("en"));
 }
 
-fn flatten(prefix: &str, v: &toml::Value, out: &mut HashMap<String, String>) {
+fn flatten(key: String, v: toml::Value, out: &mut HashMap<String, String>) {
     match v {
         toml::Value::Table(t) => {
             for (k, v) in t {
-                let key = if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") };
-                flatten(&key, v, out);
+                flatten(format!("{key}.{k}"), v, out);
             }
         }
         toml::Value::String(s) => {
-            out.insert(prefix.to_string(), s.clone());
+            out.insert(key, s);
         }
         other => {
-            out.insert(prefix.to_string(), other.to_string());
+            out.insert(key, other.to_string());
         }
     }
 }
 
-fn parse(code: &str) -> HashMap<String, String> {
+fn parse_document(text: &str) -> Result<HashMap<String, String>, toml::de::Error> {
     let mut out = HashMap::new();
-    if let Some((_, _, text)) = LOCALES.iter().find(|(c, _, _)| *c == code) {
-        match text.parse::<toml::Value>() {
-            Ok(v) => flatten("", &v, &mut out),
-            Err(e) => crate::log!("locale {code}: parse error: {e}"),
-        }
+    for (key, value) in toml::from_str::<toml::Table>(text)? {
+        flatten(key, value, &mut out);
     }
-    out
+    Ok(out)
+}
+
+fn parse(code: &str) -> HashMap<String, String> {
+    let Some((_, _, text)) = LOCALES.iter().find(|(c, _, _)| *c == code) else {
+        return HashMap::new();
+    };
+    parse_document(text).unwrap_or_else(|e| {
+        crate::log!("locale {code}: parse error: {e}");
+        HashMap::new()
+    })
 }
 
 /// Windows UI language -> locale code, or "en".
@@ -173,8 +179,7 @@ mod tests {
         let en = parse("en");
         assert!(!en.is_empty());
         for (code, _, text) in LOCALES {
-            text.parse::<toml::Value>().unwrap_or_else(|e| panic!("{code}: {e}"));
-            let table = parse(code);
+            let table = parse_document(text).unwrap_or_else(|e| panic!("{code}: {e}"));
             for (key, value) in &en {
                 let other = table.get(key).unwrap_or_else(|| panic!("{code}: missing {key}"));
                 for ph in value.split('{').skip(1).filter_map(|s| s.split('}').next()) {

@@ -2,17 +2,18 @@
 //! converted to premultiplied BGRA once per executable and kept in a cache.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND};
+use windows::core::{BOOL, Owned, PWSTR};
+use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
-use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{GetDriveTypeW, FILE_FLAGS_AND_ATTRIBUTES};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{IsWow64Process, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON};
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, LoadImageW, HICON, ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR};
+use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, LoadImageW, HICON, ICONINFO, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR};
 
 use crate::util::pcwstr;
 
@@ -24,12 +25,22 @@ pub struct Image {
     pub px: Vec<u32>,
 }
 
+// A popup normally shows at most 20 rows. Keep room for recent lists in both
+// shell icon sizes without keeping every executable ever seen by the process.
+const ICONS_PER_SIZE: usize = 64;
+
+struct CachedIcon {
+    image: Option<Image>,
+    last_used: u64,
+}
+
 #[derive(Default)]
 pub struct IconCache {
-    /// executable path -> icon (None: no icon could be read; remembered so it is not retried)
-    by_path: HashMap<String, Option<Image>>,
+    /// Small and large icons, including failed lookups, share paths with the PID map.
+    by_path: [HashMap<Rc<str>, CachedIcon>; 2],
+    access: u64,
     /// pid -> executable path, so the handle dance happens once per process
-    by_pid: HashMap<u32, Option<String>>,
+    by_pid: HashMap<u32, Option<Rc<str>>>,
     /// pid -> runs under WOW64 (a 32-bit process on 64-bit Windows)
     wow64: HashMap<u32, bool>,
     /// pid -> a handle with terminate rights could be opened
@@ -40,13 +51,23 @@ impl IconCache {
     /// The icon of `pid`'s executable, read on first use. `want` is the pixel size the caller
     /// will draw at; the shell's 32 px icon is taken when the small one would be upscaled.
     pub fn get(&mut self, pid: u32, want: i32) -> Option<&Image> {
-        let path = self.by_pid.entry(pid).or_insert_with(|| exe_path(pid)).clone()?;
-        let key = format!("{path}|{}", if want > 16 { 32 } else { 16 });
-        if !self.by_path.contains_key(&key) {
-            let img = load_icon(&path, want > 16);
-            self.by_path.insert(key.clone(), img);
+        let path = self.by_pid.entry(pid).or_insert_with(|| exe_path(pid).map(Rc::from)).as_ref()?;
+        let large = want > 16;
+        let cache = &mut self.by_path[usize::from(large)];
+        // Scan only on a miss at capacity. Repeated draws allocate no path strings.
+        if cache.len() >= ICONS_PER_SIZE && !cache.contains_key(path)
+            && let Some((oldest, _)) = cache.iter().min_by_key(|(_, entry)| entry.last_used)
+        {
+            let oldest = Rc::clone(oldest);
+            cache.remove(&oldest);
         }
-        self.by_path.get(&key).and_then(|i| i.as_ref())
+        self.access += 1;
+        let entry = cache.entry(Rc::clone(path)).or_insert_with(|| CachedIcon {
+            image: load_icon(path, large),
+            last_used: self.access,
+        });
+        entry.last_used = self.access;
+        entry.image.as_ref()
     }
 
     /// True for a 32-bit process on 64-bit Windows.
@@ -102,46 +123,52 @@ fn wow64(pid: u32) -> bool {
 }
 
 fn load_icon(path: &str, large: bool) -> Option<Image> {
+    // Shell icon lookup can open the executable. Skip UNC paths and mapped network drives.
+    let bytes = path.as_bytes();
+    if bytes.get(1..3) != Some(b":\\") || !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let root = [bytes[0] as u16, b':' as u16, b'\\' as u16, 0];
+    if !matches!(unsafe { GetDriveTypeW(pcwstr(&root)) }, 2 | 3 | 5 | 6) {
+        return None;
+    }
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let mut info = SHFILEINFOW::default();
         let flags = SHGFI_ICON | if large { SHGFI_LARGEICON } else { SHGFI_SMALLICON };
         let r = SHGetFileInfoW(pcwstr(&wide), FILE_FLAGS_AND_ATTRIBUTES(0), Some(&mut info), std::mem::size_of::<SHFILEINFOW>() as u32, flags);
-        // SHFILEINFOW is packed on 32-bit targets: copy the handle out before using it
         let hicon = info.hIcon;
         if r == 0 || hicon.is_invalid() {
             return None;
         }
-        let img = icon_to_image(hicon);
-        let _ = DestroyIcon(hicon);
-        img
+        icon_to_image(Owned::new(hicon))
     }
 }
 
-/// This executable's icon at `size` px, from the resource build.rs embeds (under winresource's default id).
+/// Load the app icon embedded by winresource at the About window's current DPI.
 pub fn own_icon(size: i32) -> Option<Image> {
+    // LoadImageW without LR_SHARED returns a private icon, released after copying its pixels.
     unsafe {
         let module = GetModuleHandleW(None).ok()?;
-        let h = LoadImageW(module, PCWSTR(32512 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR).ok()?;
-        let hicon = HICON(h.0);
-        let img = icon_to_image(hicon);
-        let _ = DestroyIcon(hicon);
-        img
+        let h = LoadImageW(Some(module.into()), IDI_APPLICATION, IMAGE_ICON, size, size, LR_DEFAULTCOLOR).ok()?;
+        icon_to_image(Owned::new(HICON(h.0)))
     }
 }
 
 /// Pixels of an HICON: the colour bitmap's alpha when it has one, else the 1-bit mask.
-unsafe fn icon_to_image(hicon: HICON) -> Option<Image> {
+fn icon_to_image(hicon: Owned<HICON>) -> Option<Image> {
     let mut ii = ICONINFO::default();
-    GetIconInfo(hicon, &mut ii).ok()?;
-    let hdc = GetDC(HWND::default());
+    // SAFETY: Owned keeps the icon alive. GetIconInfo gives us independent
+    // bitmaps, released together with this thread's screen DC after both reads.
+    unsafe { GetIconInfo(*hicon, &mut ii) }.ok()?;
+    let hdc = unsafe { GetDC(None) };
     let read = |hbm: windows::Win32::Graphics::Gdi::HBITMAP| -> Option<(i32, i32, Vec<u32>)> {
-        if hbm.is_invalid() {
+        if hdc.is_invalid() || hbm.is_invalid() {
             return None;
         }
         let mut bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, ..Default::default() }, ..Default::default() };
-        // first call: dimensions
-        if GetDIBits(hdc, hbm, 0, 0, None, &mut bi, DIB_RGB_COLORS) == 0 {
+        // SAFETY: request dimensions only, with no pixel buffer or colour table.
+        if unsafe { GetDIBits(hdc, hbm, 0, 0, None, &mut bi, DIB_RGB_COLORS) } == 0 {
             return None;
         }
         let w = bi.bmiHeader.biWidth;
@@ -155,19 +182,25 @@ unsafe fn icon_to_image(hicon: HICON) -> Option<Image> {
         bi.bmiHeader.biCompression = BI_RGB.0;
         bi.bmiHeader.biSizeImage = 0;
         let mut px = vec![0u32; (w * h) as usize];
-        if GetDIBits(hdc, hbm, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS) == 0 {
+        // SAFETY: dimensions are bounded above, and a 32-bit BI_RGB row is exactly w u32s.
+        if unsafe { GetDIBits(hdc, hbm, 0, h as u32, Some(px.as_mut_ptr().cast()), &mut bi, DIB_RGB_COLORS) } == 0 {
             return None;
         }
         Some((w, h, px))
     };
     let color = read(ii.hbmColor);
     let mask = read(ii.hbmMask);
-    let _ = ReleaseDC(HWND::default(), hdc);
-    if !ii.hbmColor.is_invalid() {
-        let _ = DeleteObject(ii.hbmColor);
-    }
-    if !ii.hbmMask.is_invalid() {
-        let _ = DeleteObject(ii.hbmMask);
+    // SAFETY: neither bitmap is selected into a DC. The copied pixels own their
+    // storage, so release all handles even if either read failed.
+    unsafe {
+        if !hdc.is_invalid() {
+            let _ = ReleaseDC(None, hdc);
+        }
+        for bitmap in [ii.hbmColor, ii.hbmMask] {
+            if !bitmap.is_invalid() {
+                let _ = DeleteObject(bitmap.into());
+            }
+        }
     }
     let (w, h, mut px) = color?;
     let has_alpha = px.iter().any(|p| p >> 24 != 0);
@@ -199,4 +232,44 @@ unsafe fn icon_to_image(hicon: HICON) -> Option<Image> {
         }
     }
     Some(Image { w, h, px })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_app_icon_has_transparent_corners_and_visible_bars() {
+        for size in [16, 24, 32, 64, 96, 128, 256] {
+            let image = own_icon(size).expect("embedded app icon");
+            assert_eq!((image.w, image.h), (size, size));
+            assert_eq!(image.px[0] >> 24, 0);
+            assert!(image.px.iter().any(|&p| p >> 24 == 255 && (p >> 16) & 255 > 200));
+        }
+    }
+
+    #[test]
+    fn icons_are_bounded_by_size_and_recent_entries_survive_pid_churn() {
+        let mut cache = IconCache::default();
+        // Synthetic names without a drive letter exercise cached misses without shell I/O.
+        for pid in 0..ICONS_PER_SIZE as u32 {
+            cache.by_pid.insert(pid, Some(Rc::from(format!("app{pid}"))));
+            assert!(cache.get(pid, 16).is_none());
+            assert!(cache.get(pid, 32).is_none());
+        }
+        cache.by_path[0].get_mut("app0").unwrap().image = Some(Image { w: 1, h: 1, px: vec![1] });
+        cache.retain_pids(&[]);
+        assert!(cache.by_pid.is_empty());
+
+        cache.by_pid.insert(10, Some(Rc::from("app0")));
+        assert_eq!(cache.get(10, 16).unwrap().px, [1]);
+        assert!(cache.get(10, 32).is_none());
+        cache.by_pid.insert(11, Some(Rc::from("new")));
+        assert!(cache.get(11, 16).is_none());
+        assert_eq!(cache.by_path[0].len(), ICONS_PER_SIZE);
+        assert!(cache.by_path[0].contains_key("app0"));
+        assert!(!cache.by_path[0].contains_key("app1"));
+        assert!(cache.by_path[1].contains_key("app1"));
+        assert!(!cache.by_path[1].contains_key("new"));
+    }
 }
