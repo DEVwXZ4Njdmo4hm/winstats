@@ -441,13 +441,27 @@ impl Change {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Actions {
+    pub is_strip: fn(HWND) -> bool,
+    pub sticky: fn(u32) -> bool,
+    pub apply: fn(u32),
+    pub rebuild: fn() -> Option<Menu>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum OnRelease {
+    #[default]
+    Pass,
+    Consume,
+    Dismiss,
+}
+
 struct Track {
     owner: HWND,
     native: Native,
-    sticky: fn(u32) -> bool,
-    apply: fn(u32),
-    rebuild: fn() -> Option<Menu>,
-    swallow_up: bool,
+    actions: Actions,
+    release: [OnRelease; 2],
     last_popup: HWND,
 }
 
@@ -503,13 +517,13 @@ pub unsafe fn message(owner: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<L
 }
 
 /// Keep toggles open while preserving Windows' mouse capture, submenus and keyboard handling.
-pub unsafe fn track(owner: HWND, menu: Menu, pt: POINT, align: TRACK_POPUP_MENU_FLAGS, sticky: fn(u32) -> bool, apply: fn(u32), rebuild: fn() -> Option<Menu>) -> u32 {
+pub unsafe fn track(owner: HWND, menu: Menu, pt: POINT, align: TRACK_POPUP_MENU_FLAGS, actions: Actions) -> u32 {
     if TRACK.with_borrow(Option::is_some) {
         return 0;
     }
     let Ok(native) = Native::new(menu, !high_contrast()) else { return 0 };
     let root = native.root();
-    TRACK.set(Some(Track { owner, native, sticky, apply, rebuild, swallow_up: false, last_popup: HWND::default() }));
+    TRACK.set(Some(Track { owner, native, actions, release: Default::default(), last_popup: HWND::default() }));
     let hook = unsafe { SetWindowsHookExW(WH_MSGFILTER, Some(hook_proc), None, GetCurrentThreadId()) }.ok();
     let r = unsafe { TrackPopupMenu(root, TPM_RETURNCMD | TPM_RIGHTBUTTON | align, pt.x, pt.y, None, owner, None) };
     if let Some(h) = hook {
@@ -522,7 +536,7 @@ pub unsafe fn track(owner: HWND, menu: Menu, pt: POINT, align: TRACK_POPUP_MENU_
 unsafe extern "system" fn hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == MSGF_MENU as i32 && lparam.0 != 0 {
         let msg = unsafe { &*(lparam.0 as *const MSG) };
-        if unsafe { sticky_click(msg) } {
+        if unsafe { menu_click(msg) } {
             return LRESULT(1);
         }
     }
@@ -538,20 +552,42 @@ fn is_menu_window(hwnd: HWND) -> bool {
     n == 6 && cls[..n] == [b'#' as u16, b'3' as u16, b'2' as u16, b'7' as u16, b'6' as u16, b'8' as u16]
 }
 
-/// True when the message is a press on a sticky item that has just been handled here.
-unsafe fn sticky_click(msg: &MSG) -> bool {
-    match msg.message {
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {}
-        WM_LBUTTONUP | WM_RBUTTONUP => {
-            return TRACK.with_borrow_mut(|t| t.as_mut().is_some_and(|t| std::mem::take(&mut t.swallow_up)));
-        }
+/// Consume both halves of a right click on the strip inside the menu loop.
+/// Otherwise Windows dismisses on press and the strip reopens on release.
+unsafe fn menu_click(msg: &MSG) -> bool {
+    let button = match msg.message {
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_LBUTTONUP => 0,
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_RBUTTONUP => 1,
         _ => return false,
-    }
-    let Some((owner, sticky, apply, rebuild)) = TRACK.with(|t| t.borrow().as_ref().map(|t| (t.owner, t.sticky, t.apply, t.rebuild))) else {
-        return false;
     };
+    // Buttons may overlap. Only take this button's action, also retiring a
+    // missed release when a fresh press arrives.
+    let Some((owner, actions, release)) = TRACK.with(|cell| {
+        let mut slot = cell.try_borrow_mut().ok()?;
+        let t = slot.as_mut()?;
+        Some((t.owner, t.actions, std::mem::take(&mut t.release[button])))
+    }) else { return false };
+    if matches!(msg.message, WM_LBUTTONUP | WM_RBUTTONUP) {
+        return match release {
+            OnRelease::Pass => false,
+            OnRelease::Consume => true,
+            OnRelease::Dismiss => {
+                // EndMenu can reenter the owner. No TRACK borrow may outlive this point.
+                let _ = unsafe { EndMenu() };
+                true
+            }
+        };
+    }
+    let arm = |action| TRACK.with_borrow_mut(|slot| {
+        let Some(t) = slot else { return false };
+        t.release[button] = action;
+        true
+    });
     let pt = msg.pt;
     let hwnd = unsafe { WindowFromPoint(pt) };
+    if button == 1 && !hwnd.is_invalid() && (actions.is_strip)(hwnd) {
+        return arm(OnRelease::Dismiss);
+    }
     if !is_menu_window(hwnd) {
         return false;
     }
@@ -566,15 +602,15 @@ unsafe fn sticky_click(msg: &MSG) -> bool {
         return false;
     }
     let id = unsafe { GetMenuItemID(hmenu, idx) };
-    if id == u32::MAX || id == 0 || !sticky(id) {
+    if id == u32::MAX || id == 0 || !(actions.sticky)(id) {
         return false;
     }
     let state = unsafe { GetMenuState(hmenu, idx as u32, MF_BYPOSITION) };
-    if state == u32::MAX || state & (MF_GRAYED.0 | MF_DISABLED.0) != 0 {
+    if state == u32::MAX || state & (MF_GRAYED.0 | MF_DISABLED.0) != 0 || !arm(OnRelease::Consume) {
         return false;
     }
-    apply(id);
-    if let Some(fresh) = rebuild() {
+    (actions.apply)(id);
+    if let Some(fresh) = (actions.rebuild)() {
         // A state change can synchronously ask us to paint. Release the track borrow first.
         let changes = TRACK.with_borrow_mut(|slot| slot.as_mut().map(|t| t.native.refresh(fresh)));
         for change in changes.into_iter().flatten() {
@@ -584,11 +620,6 @@ unsafe fn sticky_click(msg: &MSG) -> bool {
             let _ = EnumThreadWindows(GetCurrentThreadId(), Some(redraw_menu_window), LPARAM(0));
         }
     }
-    TRACK.with(|t| {
-        if let Some(t) = t.borrow_mut().as_mut() {
-            t.swallow_up = true;
-        }
-    });
     true
 }
 

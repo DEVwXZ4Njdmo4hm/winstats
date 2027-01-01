@@ -266,7 +266,7 @@ pub fn channels(modules: &[MemModule]) -> Option<usize> {
     }
 }
 
-/// "DDR5 6000 MT/s, 2 x 16 GB" style summary, or None without SMBIOS data.
+/// "DDR5 6000 MT/s, 2 x 16 GiB" style summary, or None without SMBIOS data.
 pub fn summary(modules: &[MemModule]) -> Option<String> {
     let first = modules.first()?;
     let speed = if first.configured_speed > 0 { first.configured_speed } else { first.speed };

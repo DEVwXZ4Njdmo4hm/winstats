@@ -483,7 +483,7 @@ pub fn sort_gpu(v: &mut [ProcInfo], by_vram: bool) {
 }
 
 /// The account (SID bytes) of this process.
-fn current_sid() -> Option<Vec<u8>> {
+pub(crate) fn current_sid() -> Option<Vec<u8>> {
     use windows::Win32::System::Threading::GetCurrentProcess;
     unsafe { token_sid(GetCurrentProcess()) }
 }

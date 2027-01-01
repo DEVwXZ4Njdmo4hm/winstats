@@ -138,8 +138,21 @@ impl Canvas {
     }
 
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Color) {
-        for yy in y.max(0)..(y + h).min(self.h) {
-            for xx in x.max(0)..(x + w).min(self.w) {
+        let (x0, x1) = (x.max(0), x.saturating_add(w).min(self.w));
+        if c.a == 0 || x1 <= x0 {
+            return;
+        }
+        let rows = y.max(0)..y.saturating_add(h).min(self.h);
+        if c.a == 255 {
+            let pixel = u32::from_le_bytes([c.b, c.g, c.r, 255]);
+            for yy in rows {
+                let row = yy as usize * self.w as usize;
+                self.px[row + x0 as usize..row + x1 as usize].fill(pixel);
+            }
+            return;
+        }
+        for yy in rows {
+            for xx in x0..x1 {
                 self.blend_px(xx, yy, c, 1.0);
             }
         }
@@ -244,8 +257,7 @@ impl Canvas {
     }
 
     /// Popup area chart: `values` in 0..1, right-aligned and stretched like `line_chart`, with an
-    /// antialiased line of `width` px over a fill fading from `fill_alpha` at the line to nothing
-    /// at the bottom.
+    /// antialiased line of `width` px over a gradient shared by all columns of the series.
     pub fn area_chart(&mut self, x: i32, y: i32, w: i32, h: i32, values: &[f32], line: Color, fill_alpha: f32, width: f32) {
         if w <= 1 || h <= 1 || values.is_empty() {
             return;
@@ -268,20 +280,20 @@ impl Canvas {
         let x0 = x + w - cols.len() as i32;
         let bottom = (y + h) as f32;
         let top_of = |v: f32| bottom - v.clamp(0.0, 1.0) * (h as f32 - width);
-        for (i, v) in cols.iter().enumerate() {
-            let cx = x0 + i as i32;
-            let ty = top_of(*v);
-            let span = bottom - ty;
-            if span <= 0.0 {
-                continue;
-            }
-            for yy in (ty.floor() as i32).max(y)..(y + h) {
-                let cov = ((yy as f32 + 1.0).min(bottom) - (yy as f32).max(ty)).clamp(0.0, 1.0);
-                // fade towards the bottom
-                let k = 1.0 - ((yy as f32 - ty) / h as f32).clamp(0.0, 1.0);
-                let a = fill_alpha * (0.25 + 0.75 * k * k);
-                if cov > 0.0 {
-                    self.blend_px(cx, yy, line, cov * a);
+        if fill_alpha > 0.0 {
+            // A gradient starting at each column's height makes slopes look striped.
+            let peak = top_of(cols.iter().copied().fold(0.0, f32::max));
+            let span = (bottom - peak).max(1.0);
+            for (i, v) in cols.iter().enumerate() {
+                let cx = x0 + i as i32;
+                let ty = top_of(*v);
+                for yy in (ty.floor() as i32).max(y)..(y + h) {
+                    let cov = ((yy as f32 + 1.0).min(bottom) - (yy as f32).max(ty)).clamp(0.0, 1.0);
+                    let k = 1.0 - ((yy as f32 - peak) / span).clamp(0.0, 1.0);
+                    let a = fill_alpha * (0.12 + 0.88 * k);
+                    if cov > 0.0 {
+                        self.blend_px(cx, yy, line, cov * a);
+                    }
                 }
             }
         }
@@ -623,26 +635,32 @@ impl Canvas {
 
     /// Composite a rectangle of another canvas onto this one at (dx, dy).
     pub fn blit_rect(&mut self, src: &Canvas, sx: i32, sy: i32, w: i32, h: i32, dx: i32, dy: i32) {
-        for yy in 0..h {
-            let (ssy, ddy) = (sy + yy, dy + yy);
-            if ssy < 0 || ssy >= src.h || ddy < 0 || ddy >= self.h {
-                continue;
-            }
-            for xx in 0..w {
-                let (ssx, ddx) = (sx + xx, dx + xx);
-                if ssx < 0 || ssx >= src.w || ddx < 0 || ddx >= self.w {
-                    continue;
-                }
-                let s = src.px[(ssy * src.w + ssx) as usize];
-                let sa = (s >> 24) & 0xFF;
+        // Clip to both canvases before converting negative offsets to slice indices.
+        let x0 = 0.max(sx.saturating_neg()).max(dx.saturating_neg());
+        let x1 = w.min(src.w.saturating_sub(sx)).min(self.w.saturating_sub(dx));
+        let y0 = 0.max(sy.saturating_neg()).max(dy.saturating_neg());
+        let y1 = h.min(src.h.saturating_sub(sy)).min(self.h.saturating_sub(dy));
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let len = (x1 - x0) as usize;
+        for yy in y0..y1 {
+            let from = (sy + yy) as usize * src.w as usize + (sx + x0) as usize;
+            let to = (dy + yy) as usize * self.w as usize + (dx + x0) as usize;
+            let row = &mut self.px[to..to + len];
+            for (&s, pixel) in src.px[from..from + len].iter().zip(row) {
+                let sa = s >> 24;
                 if sa == 0 {
                     continue;
                 }
-                let idx = (ddy * self.w + ddx) as usize;
-                let d = self.px[idx];
+                if sa == 255 {
+                    *pixel = s;
+                    continue;
+                }
+                let d = *pixel;
                 let inv = 255 - sa;
                 let ch = |shift: u32| ((s >> shift) & 0xFF) + ((d >> shift) & 0xFF) * inv / 255;
-                self.px[idx] = ch(24).min(255) << 24 | ch(16).min(255) << 16 | ch(8).min(255) << 8 | ch(0).min(255);
+                *pixel = ch(24).min(255) << 24 | ch(16).min(255) << 16 | ch(8).min(255) << 8 | ch(0).min(255);
             }
         }
     }
@@ -1189,6 +1207,40 @@ impl Drop for TextRenderer {
 }
 
 #[cfg(test)]
+mod rendering_tests {
+    use super::*;
+
+    #[test]
+    fn rectangles_clip_both_canvases_and_preserve_premultiplied_alpha() {
+        let mut dst = Canvas::new();
+        dst.resize(4, 2);
+        dst.fill_rect(-1, -1, 5, 3, WHITE);
+        dst.fill_rect(1, 1, i32::MAX, 1, Color::rgb(1, 2, 3));
+        dst.fill_rect(0, 0, 4, 2, Color::rgba(0, 0, 0, 0));
+        assert_eq!(&dst.px[4..], &[0xffffffff, 0xff010203, 0xff010203, 0xff010203]);
+        let mut src = Canvas::new();
+        src.resize(3, 1);
+        src.px.copy_from_slice(&[0, 0xff123456, 0x80000000]);
+        dst.blit_rect(&src, -1, -1, 5, 2, 0, -1);
+        assert_eq!(&dst.px[..4], &[0xffffffff, 0xffffffff, 0xff123456, 0xff7f7f7f]);
+        dst.blit_rect(&src, 0, 0, 4, 1, -1, 1);
+        assert_eq!(&dst.px[4..], &[0xff123456, 0xff000001, 0xff010203, 0xff010203]);
+    }
+
+    #[test]
+    fn area_gradient_uses_the_visible_peak_for_every_column() {
+        let mut chart = Canvas::new();
+        chart.resize(32, 16);
+        chart.area_chart(0, 0, 32, 16, &[1.0, 0.5], WHITE, 1.0, 1.0);
+        let alpha = |x: usize, y: usize| chart.px[y * 32 + x] >> 24;
+        assert_eq!(alpha(1, 11), alpha(30, 11));
+        assert!(alpha(1, 11) > alpha(1, 15));
+        assert!(alpha(1, 15) > 0);
+        assert_eq!(alpha(30, 2), 0);
+    }
+}
+
+#[cfg(test)]
 mod text_tests {
     use super::*;
 
@@ -1223,9 +1275,9 @@ mod text_tests {
     fn mixed_text_uses_the_same_runs_for_measurement_and_painting() {
         let mut renderer = TextRenderer::new();
         let f = FontSpec { px: 16, weight: FW_NORMAL };
-        let text = "NET 下载：↓12.5 MB/s";
+        let text = "NET 下载：↓12.5 MiB/s";
         let layout = renderer.layout(text, f);
-        let parts = [("NET ", LATIN), ("下载：↓", CHINESE), ("12.5 MB/s", LATIN)];
+        let parts = [("NET ", LATIN), ("下载：↓", CHINESE), ("12.5 MiB/s", LATIN)];
         assert_eq!(layout.runs.len(), parts.len());
         let mut x = 0;
         for (run, (part, face)) in layout.runs.iter().zip(parts) {

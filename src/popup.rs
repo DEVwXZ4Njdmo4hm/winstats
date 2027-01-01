@@ -243,8 +243,8 @@ enum Extra {
     None,
     /// a load bar between the label and the value, 0..1
     Bar(f32),
-    /// a click on the row opens this text under it (the expand key, the text)
-    Expand(&'static str, String),
+    /// Translation key for a tooltip limited to the label.
+    LabelTip(&'static str),
     /// hovering the row shows this
     Tip(String),
     /// a small word before the value saying what it is, and what hovering shows ("" = nothing)
@@ -382,7 +382,7 @@ pub struct Popup {
     copied: Option<(String, Instant)>,
     /// pinned process rows
     locks: Vec<Lock>,
-    /// expandable blocks the user opened ("cpu_features", "disk:<model>")
+    /// expandable blocks the user opened ("more:cpu", "disk:<model>")
     expanded: std::collections::HashSet<String>,
     /// SYS / USER filter of the process lists, as configured (drawn on the section header)
     pub proc_filter: (bool, bool),
@@ -1621,7 +1621,7 @@ impl Ui<'_> {
         self.frow_x(key, default_on, label, value, color, Extra::None);
     }
 
-    /// `frow` with something that goes with the row: a block a click opens, a tooltip.
+    /// A fold row with a bar, tooltip, tag or link.
     fn frow_x(&mut self, key: &'static str, default_on: bool, label: &str, value: &str, color: Color, extra: Extra) {
         let on = default_on != self.flipped.contains(key);
         self.fold.push(FRow { key, on, label: label.to_string(), value: value.to_string(), color, extra });
@@ -1679,11 +1679,9 @@ impl Ui<'_> {
             }
             match r.extra {
                 Extra::None | Extra::Bar(_) => {}
-                Extra::Expand(key, text) => {
-                    if self.expanded.contains(key) && !text.is_empty() {
-                        self.wrapped(&text, self.t.dim);
-                    }
-                    self.clickable(start, Action::Expand(key.to_string()));
+                Extra::LabelTip(key) => {
+                    let (w, h) = self.c.measure_text(&r.label, f);
+                    self.tips_for_rect(self.x0 + self.indent, start, w.min(self.w), h, t(key));
                 }
                 Extra::Tip(text) => self.hover_tip(start, text),
                 Extra::Tag(_, text) => {
@@ -2050,8 +2048,8 @@ impl Ui<'_> {
             ]
         } else {
             [
-                (format!("R {}", t("popup.read")), m.disk_read, a, READ, true, None),
-                (format!("W {}", t("popup.write")), m.disk_write, b, WRITE, true, None),
+                (t("popup.read"), m.disk_read, a, READ, true, None),
+                (t("popup.write"), m.disk_write, b, WRITE, true, None),
             ]
         };
         if network && self.t.net_upload_first {
@@ -2602,16 +2600,8 @@ fn draw_cpu(ui: &mut Ui, m: &MetricsData) {
         ui.frow("cpu.sockets", false, &t("popup.sockets"), &m.cpu_sockets.to_string(), text);
     }
     let c = &m.sys.cpu;
-    if c.cache.iter().any(|v| *v > 0) {
-        // only the levels the CPU has: "Cache L1 / L2" on a Core 2 without L3
-        let levels: Vec<usize> = (0..3).filter(|i| c.cache[*i] > 0).collect();
-        let mut label = t("popup.cache");
-        if let Some(i) = label.find(" L1") {
-            label.truncate(i);
-            label.push(' ');
-            label.push_str(&levels.iter().map(|i| format!("L{}", i + 1)).collect::<Vec<_>>().join(" / "));
-        }
-        ui.frow("cpu.cache", false, &label, &levels.iter().map(|i| format_bytes(c.cache[*i])).collect::<Vec<_>>().join(" / "), text);
+    if let Some(bytes) = c.last_level_cache() {
+        ui.frow_x("cpu.cache", false, &t("popup.cache"), &format_bytes(bytes), text, Extra::LabelTip("popup.cache_tip"));
     }
     match (c.base_mhz, c.max_mhz) {
         (Some(b), Some(x)) if x > b => {
@@ -2621,10 +2611,6 @@ fn draw_cpu(ui: &mut Ui, m: &MetricsData) {
             ui.frow("cpu.base_clock", false, &t("popup.base_clock"), &clock_text(b), text);
         }
         _ => {}
-    }
-    if !c.features.is_empty() {
-        // a click on the row opens the full list of extensions the CPU reports
-        ui.frow_x("cpu.instructions", false, &t("popup.instructions"), &c.features, text, Extra::Expand("cpu_features", c.all_features.clone()));
     }
     // under a hypervisor (Hyper-V, VBS) Windows reports the firmware switch as off
     if c.hypervisor {
@@ -2725,7 +2711,7 @@ fn draw_gpu(ui: &mut Ui, m: &MetricsData) {
                 let right = if shown && a.dedicated >= 512 * 1024 * 1024 { temp.clone() } else { String::new() };
                 let color = if shown { ui.t.text } else { ui.t.dim };
                 let action = (several && !shown).then(|| Action::SelectGpu(a.name.clone()));
-                // the card's own memory next to its name: "AMD Radeon RX 9070 XT · 16 GB"
+                // the card's own memory next to its name: "AMD Radeon RX 9070 XT · 16 GiB"
                 let name = match vram_size(a.dedicated) {
                     Some(size) => format!("{} \u{00B7} {size}", a.name),
                     None => a.name.clone(),
@@ -2776,7 +2762,7 @@ fn draw_gpu(ui: &mut Ui, m: &MetricsData) {
         };
         ui.frow_x(key, default_on, &label, &pct(v), ui.t.usage(v, text), Extra::Bar(v));
     }
-    // memory of the primary adapter in use: "1.2 / 5.9 GB · shared 0.4 GB"
+    // memory of the primary adapter in use: "1.2 / 5.9 GiB · shared 0.4 GiB"
     let primary = m.gpu_primary.as_ref().and_then(|p| m.gpu_adapters.iter().find(|a| a.luid == p.luid));
     let adapter_mem = primary.map(adapter_mem).unwrap_or_default();
     if !adapter_mem.is_empty() {
@@ -2826,7 +2812,7 @@ fn draw_gpu(ui: &mut Ui, m: &MetricsData) {
     if let Some(v) = fan {
         ui.frow("gpu.fan", false, &t("popup.fan"), &v, text);
     }
-    // "PCIe 3.0 x16 (max 3.0 x16) · 1.2 GB/s"
+    // "PCIe 3.0 x16 (max 3.0 x16) · 1.2 GiB/s"
     let mut link = String::new();
     if let (Some(g), Some(w)) = (p.pcie_gen, p.pcie_width) {
         link = format!("{}.0 x{w}", g);
@@ -2919,7 +2905,7 @@ fn draw_npu(ui: &mut Ui, m: &MetricsData) {
         Some(v) => ui.frow("npu.load", true, &t("popup.load"), &pct(v), ui.t.usage(v, text)),
         None => ui.frow("npu.load", true, &t("popup.load"), &t("popup.na"), text),
     }
-    // "1.1 / 47.2 GB": the system memory an NPU works in, a card's own memory
+    // "1.1 / 47.2 GiB": the system memory an NPU works in, a card's own memory
     let (used, total) = m.npus.iter().filter_map(|a| a.memory()).fold((0u64, 0u64), |s, x| (s.0 + x.0, s.1 + x.1));
     if total > 0 {
         let shared = m.npus.iter().all(|a| a.dedicated == 0);
@@ -2939,8 +2925,7 @@ fn draw_npu(ui: &mut Ui, m: &MetricsData) {
     proc_list(ui, &m.top_npu, ProcMode::Gpu, m.top_n, None);
 }
 
-/// A card's own video memory as its box says it: whole gigabytes ("16 GB" for the 15.8 GiB
-/// Windows reports); None for an integrated GPU without memory of its own.
+/// A card's dedicated video memory, rounded to whole GiB where possible.
 fn vram_size(bytes: u64) -> Option<String> {
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let gib = bytes as f64 / GIB;
@@ -2953,7 +2938,7 @@ fn vram_size(bytes: u64) -> Option<String> {
     }
 }
 
-/// Adapter memory in use where the counters have it: "1.2 / 5.9 GB · shared 0.4 GB"; an iGPU's
+/// Adapter memory in use where the counters have it: "1.2 / 5.9 GiB · shared 0.4 GiB"; an iGPU's
 /// small dedicated carve-out stays empty, only its shared use is shown then. "" when unknown.
 fn adapter_mem(a: &crate::metrics::gpu::AdapterInfo) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -3113,7 +3098,7 @@ fn draw_disk(ui: &mut Ui, m: &MetricsData) {
     proc_list(ui, &m.top_io, ProcMode::Io, m.top_n, None);
 }
 
-/// Every physical disk as a card: "NVMe · 1 TB · 38 °C"; rates, activity, SSD / TRIM, serial and
+/// Every physical disk as a card: "NVMe · 1 TiB · 38 °C"; rates, activity, SSD / TRIM, serial and
 /// firmware open with a click on the name or the chevron, the rest of the card counts the disk in
 /// the graph or not.
 fn physical_disks(ui: &mut Ui, m: &MetricsData) {
@@ -3277,6 +3262,42 @@ mod tests {
     }
 
     #[test]
+    fn cpu_llc_uses_last_available_level_and_limits_the_tip_to_its_label() {
+        use super::{BODY_DIP, Canvas, FW_NORMAL, Kind, MetricsData, Ui, draw_kind};
+        use std::collections::HashSet;
+        let mut data = MetricsData::default();
+        for (levels, llc) in [
+            ([0, 0, 0], None), ([64, 0, 0], Some(64)),
+            ([64, 512, 0], Some(512)), ([64, 512, 256], Some(256)),
+        ] {
+            data.sys.cpu.cache = levels.to_vec();
+            assert_eq!(data.sys.cpu.last_level_cache(), llc);
+        }
+        data.sys.cpu.cache = vec![1 << 20, 8 << 20, 32 << 20];
+        let theme = crate::widgets::test_theme(crate::widgets::ColorMode::Accent);
+        let mut canvas = Canvas::new();
+        canvas.resize(360, 900);
+        let none = HashSet::new();
+        let open = HashSet::from(["more:cpu".to_owned()]);
+        let pinned = HashSet::from(["cpu.cache".to_owned()]);
+        for (lang, expected) in [("en", "Last Level Cache"), ("zh", "末级缓存（Last Level Cache）")] {
+            crate::i18n::set_language(lang);
+            assert_eq!(crate::i18n::t("popup.cache"), "LLC");
+            for (expanded, flipped) in [(&open, &none), (&none, &pinned)] {
+                let (mut icons, mut locks, mut frozen) = (Default::default(), Vec::new(), None);
+                let mut ui = Ui::new(&mut canvas, &theme, 360, &mut icons, &mut locks, &mut frozen, expanded, flipped, &[]);
+                draw_kind(&mut ui, Kind::Cpu, &data);
+                let tip = ui.tips.iter().find(|t| t.text == expected).unwrap();
+                let f = ui.font(BODY_DIP, FW_NORMAL);
+                assert_eq!((tip.w, tip.h), ui.c.measure_text("LLC", f));
+                assert!(tip.contains(tip.x, tip.y));
+                assert!(!tip.contains(tip.x + tip.w, tip.y));
+                assert!(!tip.contains(330, tip.y));
+            }
+        }
+    }
+
+    #[test]
     fn card_value_uses_spare_space_and_preserves_overflow_tooltips() {
         use super::{Canvas, Ui, FW_NORMAL};
         let mut c = Canvas::new();
@@ -3285,7 +3306,7 @@ mod tests {
         let (mut icons, mut locks, mut frozen) = (Default::default(), Vec::new(), None);
         let none = std::collections::HashSet::new();
         let mut ui = Ui::new(&mut c, &theme, 480, &mut icons, &mut locks, &mut frozen, &none, &none, &[]);
-        let value = "5.0 GB / 12 GB · 共享 300 MB";
+        let value = "5.0 GiB / 12 GiB · 共享 300 MiB";
         let f = ui.font(super::BODY_DIP, FW_NORMAL);
         ui.w = ui.c.measure_text("显存", f).0 + theme.s(8.0) + ui.c.measure_text(value, f).0;
         ui.row("显存", value);
@@ -3495,7 +3516,7 @@ mod tests {
         use super::net_proc_rates;
         let p = network_process();
         assert_eq!(net_proc_rates(Some(&p), true, true), ["↑ 1.0Mb/s", "↓ 8.4Mb/s"]);
-        assert_eq!(net_proc_rates(Some(&p), false, false), ["↓ 1.0MB/s", "↑ 122KB/s"]);
+        assert_eq!(net_proc_rates(Some(&p), false, false), ["↓ 1.0MiB/s", "↑ 122KiB/s"]);
         assert_eq!(net_proc_rates(None, true, true), ["↑ —", "↓ —"]);
     }
 

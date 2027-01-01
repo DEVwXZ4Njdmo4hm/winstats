@@ -551,7 +551,7 @@ pub fn hw_names(m: &MetricsData, tel: &Telemetry) -> HwNames {
         .collect();
     let total: u64 = m.mem_modules.iter().map(|x| x.size).sum();
     let ram = match m.mem_modules.first() {
-        Some(x) if total > 0 => format!("{} GB {}", (total as f64 / (1u64 << 30) as f64).round(), x.mem_type).trim().to_string(),
+        Some(x) if total > 0 => format!("{} {} {}", (total as f64 / (1u64 << 30) as f64).round(), crate::util::unit("gb"), x.mem_type).trim().to_string(),
         _ => String::new(),
     };
     let ssd = m.disks.first().map(|d| {

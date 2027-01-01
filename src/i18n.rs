@@ -57,6 +57,10 @@ pub fn set_language(code: &str) {
     USE_CHINESE.set(language_index(code) == 1);
 }
 
+pub fn current_language() -> &'static str {
+    LOCALES[usize::from(USE_CHINESE.get())].0
+}
+
 pub fn t(key: &str) -> String {
     if USE_CHINESE.get() && let Some(s) = CHINESE.get(key) {
         return s.clone();

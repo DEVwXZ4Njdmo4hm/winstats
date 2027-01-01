@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::sync::LazyLock;
 use windows::Win32::Foundation::ERROR_SUCCESS;
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegGetValueW};
 use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::core::{s, w, BOOL, PCSTR, PCWSTR};
@@ -213,10 +213,10 @@ pub fn unit(key: &str) -> String {
     // no locale loaded (tests) or a missing key: the English unit
     match key {
         "b" => "B",
-        "kb" => "KB",
-        "mb" => "MB",
-        "gb" => "GB",
-        "tb" => "TB",
+        "kb" => "KiB",
+        "mb" => "MiB",
+        "gb" => "GiB",
+        "tb" => "TiB",
         "per_s" => "/s",
         "mbit" => "Mbit",
         "gbit" => "Gbit",
@@ -288,17 +288,31 @@ mod rate_tests {
     }
 
     #[test]
-    fn network_bytes_keep_existing_binary_units() {
+    fn network_bytes_use_binary_prefixes() {
         for (bytes, expected) in [
             (-1.0, "0 B/s"),
             (0.0, "0 B/s"),
             (1.0, "1 B/s"),
             (1023.0, "1023 B/s"),
-            (1024.0, "1 KB/s"),
-            (1_048_576.0, "1.0 MB/s"),
-            (1_073_741_824.0, "1.00 GB/s"),
+            (1024.0, "1 KiB/s"),
+            (1_048_576.0, "1.0 MiB/s"),
+            (1_073_741_824.0, "1.00 GiB/s"),
         ] {
             assert_eq!(format_net_rate(bytes, false), expected, "{bytes} bytes/s");
+        }
+    }
+
+    #[test]
+    fn binary_sizes_and_rates_match_in_both_languages() {
+        for language in ["en", "zh"] {
+            crate::i18n::set_language(language);
+            assert_eq!(format_bytes(1 << 10), "1 KiB");
+            assert_eq!(format_bytes(30 << 20), "30 MiB");
+            assert_eq!(format_bytes(1 << 30), "1.0 GiB");
+            assert_eq!(format_bytes(1 << 40), "1.00 TiB");
+            assert_eq!(format_size(1 << 30), "1.00 GiB");
+            assert_eq!(format_bytes_rate(1048576.), "1.0 MiB/s");
+            assert_eq!(format_net_rate(125000., true), "1.0 Mb/s");
         }
     }
 }
@@ -323,36 +337,7 @@ pub fn format_duration(secs: u32) -> String {
     if h > 0 { format!("{h} {} {m:02} {}", unit("h"), unit("min")) } else { format!("{m} {}", unit("min")) }
 }
 
-const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE: &str = "winstats";
-
-/// True when the HKCU Run entry points at this executable.
-pub fn autostart_enabled() -> bool {
-    let k = wide(RUN_KEY);
-    let v = wide(RUN_VALUE);
-    let mut buf = [0u16; 1024];
-    let mut size: u32 = (buf.len() * 2) as u32;
-    let r = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, pcwstr(&k), pcwstr(&v), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size))
-    };
-    r == ERROR_SUCCESS
-}
-
-pub fn set_autostart(enable: bool) -> bool {
-    let k = wide(RUN_KEY);
-    let v = wide(RUN_VALUE);
-    unsafe {
-        if enable {
-            let Ok(exe) = std::env::current_exe() else { return false };
-            let data = wide(&format!("\"{}\"", exe.display()));
-            RegSetKeyValueW(HKEY_CURRENT_USER, pcwstr(&k), pcwstr(&v), REG_SZ.0, Some(data.as_ptr() as *const _), (data.len() * 2) as u32) == ERROR_SUCCESS
-        } else {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, pcwstr(&k), pcwstr(&v)) == ERROR_SUCCESS
-        }
-    }
-}
-
-/// "18.85 GB" / "512 MB", Stats-style size with two decimals for gigabytes.
+/// "18.85 GiB" / "512 MiB", with two decimals for gibibytes.
 pub fn format_size(b: u64) -> String {
     let f = b as f64;
     const K: f64 = 1024.0;

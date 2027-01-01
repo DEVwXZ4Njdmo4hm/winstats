@@ -12,6 +12,7 @@ mod about;
 mod backdrop;
 mod popup;
 mod procicon;
+mod startup;
 mod style;
 mod taskbar;
 mod util;
@@ -57,6 +58,7 @@ const MENU_CONFIG: usize = 2;
 const MENU_RELOAD: usize = 3;
 const MENU_TASKMGR: usize = 4;
 const MENU_ABOUT: usize = 5;
+const MENU_AUTOSTART_ADMIN: usize = 6;
 
 struct App {
     cfg: Config,
@@ -90,6 +92,7 @@ struct App {
     sleep: metrics::sleepdrain::SleepTracker,
     keep_awake: bool,
     menu_displays: Vec<taskbar::DisplayTaskbar>,
+    startup: startup::State,
     /// last logged layout (widget kinds and widths), to log only changes
     layout_sig: String,
     /// floating mode: the strip is hidden while a full-screen game or presentation runs
@@ -165,6 +168,9 @@ fn configured_metrics(cfg: &Config) -> Metrics {
 fn main() {
     // `--diag [file]`: dump what every metric source returns and exit (no window, no config)
     let args: Vec<String> = std::env::args().collect();
+    if startup::handle_helper(&args) {
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--diag") {
         diag::run(args.get(i + 1).map(String::as_str).unwrap_or("winstats-diag.txt"));
         return;
@@ -275,6 +281,7 @@ fn main() {
             sleep: metrics::sleepdrain::SleepTracker::load(),
             keep_awake: false,
             menu_displays: Vec::new(),
+            startup: startup::State::default(),
             layout_sig: String::new(),
             fullscreen_hidden: false,
             wm_taskbar_created,
@@ -1738,7 +1745,8 @@ fn build_menu(st: &MenuState) -> menu::Menu {
     menu.submenu(&t("menu.settings"), settings).icon(Icon::Gear);
 
     menu.separator();
-    menu.item(MENU_AUTOSTART, &t("menu.start_with_windows"), util::autostart_enabled()).icon(Icon::Power);
+    menu.item(MENU_AUTOSTART, &t("menu.start_with_windows"), st.startup.normal).icon(Icon::Power);
+    menu.item(MENU_AUTOSTART_ADMIN, &t("menu.start_with_windows_admin"), st.startup.admin).icon(Icon::Shield);
     menu.separator();
     menu.item(MENU_TASKMGR, &t("menu.task_manager"), false).icon(Icon::Pulse);
     menu.item(MENU_CONFIG, &t("menu.open_config"), false).icon(Icon::File);
@@ -1768,6 +1776,7 @@ fn toggle(list: &mut Vec<String>, item: String) {
 /// the menu runs its modal loop.
 struct MenuState {
     hidden: HWND,
+    startup: startup::State,
     cfg: Config,
     hybrid: bool,
     splittable: bool,
@@ -1787,11 +1796,14 @@ struct MenuState {
 
 /// Keep display IDs stable while the menu stays open.
 fn menu_state(fresh: bool) -> Option<MenuState> {
+    let startup = fresh.then(startup::State::read);
     with_app(|app| {
+        if let Some(state) = startup { app.startup = state; }
         if fresh { app.menu_displays = taskbar::displays(); }
         let (anchor, align) = app.menu_anchor();
         MenuState {
             hidden: app.hidden,
+            startup: app.startup,
             cfg: app.cfg.clone(),
             hybrid: app.metrics.cpu_hybrid(),
             splittable: app.metrics.cpu_breaks().iter().any(|b| *b),
@@ -1812,7 +1824,8 @@ fn menu_state(fresh: bool) -> Option<MenuState> {
 fn menu_sticky(id: u32) -> bool {
     let id = id as usize;
     match id {
-        MENU_EXIT | MENU_CONFIG | MENU_RELOAD | MENU_TASKMGR | MENU_ABOUT => false,
+        MENU_EXIT | MENU_CONFIG | MENU_RELOAD | MENU_TASKMGR | MENU_ABOUT | MENU_AUTOSTART_ADMIN => false,
+        MENU_AUTOSTART => with_app(|app| !app.startup.admin).unwrap_or(false),
         c if (MENU_DISPLAY_BASE..MENU_STYLE_BASE).contains(&c) => false,
         _ => true,
     }
@@ -1825,6 +1838,7 @@ fn menu_rebuild() -> Option<menu::Menu> {
 #[cfg(test)]
 fn test_menu_state() -> MenuState {
     MenuState {
+        startup: startup::State::default(),
         hidden: HWND::default(), cfg: Config::default(), hybrid: true, splittable: true,
         gpu_ok: true, npu_ok: true, battery_ok: true, displays: Vec::new(), dpi: 96,
         vertical: true, light: false, anchor: POINT::default(), align: TPM_LEFTALIGN,
@@ -1858,6 +1872,7 @@ fn local_context_menu() {
     let mut st = test_menu_state();
     for (lang, selected) in [("zh", 1), ("en", 0)] {
         st.cfg.language = lang.into();
+        st.startup = startup::State { normal: lang == "zh", admin: lang == "en" };
         i18n::set_language(lang);
         let native = menu::Native::new(build_menu(&st), false).unwrap();
         let menu = native.root();
@@ -1866,6 +1881,13 @@ fn local_context_menu() {
         let order = unsafe { GetMenuState(menu, MENU_NET_UPLOAD_FIRST as u32, MF_BYCOMMAND) };
         let background = unsafe { GetMenuState(menu, MENU_NET_BACKGROUND as u32, MF_BYCOMMAND) };
         let taskmgr = unsafe { GetMenuState(menu, MENU_TASKMGR as u32, MF_BYCOMMAND) };
+        for (cmd, checked) in [(MENU_AUTOSTART, st.startup.normal), (MENU_AUTOSTART_ADMIN, st.startup.admin)] {
+            let state = unsafe { GetMenuState(menu, cmd as u32, MF_BYCOMMAND) };
+            assert_ne!(state, u32::MAX);
+            assert_eq!(state & MF_CHECKED.0 != 0, checked);
+        }
+        let logon = [t("menu.start_with_windows"), t("menu.start_with_windows_admin")];
+        assert!(titles.windows(2).any(|pair| pair == logon));
         let mut root = 0..unsafe { GetMenuItemCount(Some(menu)) };
         assert!(!root.clone().any(|i| title_at(menu, i) == t("menu.language")));
         let pos = root.find(|&i| title_at(menu, i) == t("menu.settings")).unwrap();
@@ -1922,10 +1944,15 @@ fn menu_command(cmd: u32) {
         MENU_RELOAD => {
             with_app(|app| app.reload());
         }
-        MENU_AUTOSTART => {
-            let enable = !util::autostart_enabled();
-            if !util::set_autostart(enable) {
-                log!("autostart change failed");
+        MENU_AUTOSTART | MENU_AUTOSTART_ADMIN => {
+            if let Some(state) = with_app(|app| app.startup) {
+                startup::toggle(state, cmd as usize == MENU_AUTOSTART_ADMIN);
+                // Only an ordinary toggle keeps the menu open. When a UAC
+                // request is pending, the next menu open reads the result.
+                if cmd as usize == MENU_AUTOSTART && !state.admin {
+                    let normal = startup::State::normal_enabled();
+                    with_app(|app| app.startup.normal = normal);
+                }
             }
         }
         other => {
@@ -1939,7 +1966,12 @@ fn show_menu() {
     let menu = build_menu(&st);
     let cmd = unsafe {
         let _ = SetForegroundWindow(st.hidden);
-        let r = menu::track(st.hidden, menu, st.anchor, st.align, menu_sticky, menu_command, menu_rebuild);
+        let r = menu::track(st.hidden, menu, st.anchor, st.align, menu::Actions {
+            is_strip: |hwnd| with_app(|app| app.bar == hwnd).unwrap_or(false),
+            sticky: menu_sticky,
+            apply: menu_command,
+            rebuild: menu_rebuild,
+        });
         let _ = PostMessageW(Some(st.hidden), WM_NULL, WPARAM(0), LPARAM(0));
         r
     };

@@ -14,6 +14,40 @@ thread_local! {
     static MEASURED: Cell<u32> = const { Cell::new(0) };
     static DRAWN: Cell<u32> = const { Cell::new(0) };
     static PREVIEW: Cell<Option<Canvas>> = const { Cell::new(None) };
+    static STRIP: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    static RIGHT_PRESS: Cell<Option<(u32, i32)>> = const { Cell::new(None) };
+    static DISMISSED: Cell<bool> = const { Cell::new(false) };
+}
+
+// Exercise the installed menu filter without injecting any physical input.
+fn filter_mouse(message: u32, x: i32) -> bool {
+    filter_at(message, POINT { x, y: 8 })
+}
+
+fn filter_at(message: u32, pt: POINT) -> bool {
+    let msg = MSG { message, pt, ..Default::default() };
+    unsafe { CallMsgFilterW(&msg, MSGF_MENU as i32) }.as_bool()
+}
+
+// Exercise a toggle with a no-op handler. Only its own button release is consumed.
+fn toggle_releases(owner: HWND, popup: HWND) -> bool {
+    let mut rect = RECT::default();
+    unsafe {
+        let menu = HMENU(SendMessageW(popup, MN_GETHMENU, None, None).0 as _);
+        let Some(pos) = (0..GetMenuItemCount(Some(menu))).find(|&i| GetMenuItemID(menu, i) == super::MENU_AUTOSTART as u32) else {
+            return false;
+        };
+        if GetMenuItemRect(Some(owner), menu, pos as u32, &mut rect).is_err() { return false; }
+    }
+    let pt = POINT { x: (rect.left + rect.right) / 2, y: (rect.top + rect.bottom) / 2 };
+    for (down, up, other) in [(WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONUP), (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_LBUTTONUP)] {
+        let got = [filter_at(down, pt), filter_at(other, pt), filter_at(up, pt)];
+        if got != [true, false, true] {
+            eprintln!("toggle {down}: press, other release, matching release = {got:?}");
+            return false;
+        }
+    }
+    true
 }
 
 /// Ask the menu itself to paint into a private bitmap, including the native arrows.
@@ -76,10 +110,22 @@ unsafe extern "system" fn owner(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
             WM_ENTERIDLE if w.0 == MSGF_MENU as usize && DRAWN.get() > 0 => {
                 hidden_wndproc(hwnd, msg, w, l);
                 PREVIEW.set(snapshot(HWND(l.0 as _)));
+                if let Some((press, x)) = RIGHT_PRESS.take() {
+                    let handled = toggle_releases(hwnd, HWND(l.0 as _))
+                        && !filter_mouse(WM_RBUTTONUP, x)
+                        && !filter_mouse(WM_LBUTTONDOWN, x)
+                        && !filter_mouse(WM_RBUTTONDOWN, 340)
+                        && filter_mouse(press, x)
+                        && !filter_mouse(WM_LBUTTONUP, x)
+                        && filter_mouse(WM_RBUTTONUP, x);
+                    DISMISSED.set(handled);
+                    if handled { return LRESULT(0); }
+                }
                 let _ = EndMenu();
                 LRESULT(0)
             }
             WM_TIMER if w.0 == 1 => {
+                DISMISSED.set(false);
                 let _ = EndMenu();
                 LRESULT(0)
             }
@@ -95,6 +141,12 @@ fn exercise() {
         let wc = WNDCLASSW { hInstance: instance, lpfnWndProc: Some(owner), lpszClassName: class, ..Default::default() };
         assert_ne!(RegisterClassW(&wc), 0);
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class, PCWSTR::null(), WS_POPUP, 0, 0, 1, 1, None, None, Some(instance), None).unwrap();
+        let actions = menu::Actions {
+            is_strip: |hwnd| hwnd == STRIP.get(),
+            sticky: |id| id == super::MENU_AUTOSTART as u32,
+            apply: |_| {},
+            rebuild: || None,
+        };
         let mut st = test_menu_state();
         st.hidden = hwnd;
         let mut baseline = None;
@@ -128,7 +180,7 @@ fn exercise() {
                 }
             };
             assert_ne!(SetTimer(Some(hwnd), 1, 600, None), 0);
-            let cmd = menu::track(hwnd, tree, POINT { x: 20, y: 20 }, TPM_LEFTALIGN, |_| false, |_| {}, || None);
+            let cmd = menu::track(hwnd, tree, POINT { x: 20, y: 20 }, TPM_LEFTALIGN, actions);
             KillTimer(Some(hwnd), 1).unwrap();
             assert_eq!(cmd, 0);
             assert!(MEASURED.get() > 0 && DRAWN.get() > 0, "missing owner-draw notifications");
@@ -146,6 +198,27 @@ fn exercise() {
             println!("{panel} {lang} measured {}, drawn {}, GDI/USER {counts:?}", MEASURED.get(), DRAWN.get());
             if i >= 1 { assert_eq!(counts, *baseline.get_or_insert(counts)); }
         }
+        // Keep the visible test strip out of the owner-draw resource baseline.
+        let strip = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class, PCWSTR::null(),
+            WS_POPUP | WS_VISIBLE, 0, 0, 300, 16, None, None, Some(instance), None).unwrap();
+        STRIP.set(strip);
+        // First compare against ordinary dismissal with the same strip visible.
+        let gestures = [(WM_RBUTTONDOWN, 20), (WM_RBUTTONDOWN, 284), (WM_RBUTTONDBLCLK, 284)];
+        for i in 0..72 {
+            let gesture = (i >= 24).then_some(gestures[i % gestures.len()]);
+            RIGHT_PRESS.set(gesture);
+            DISMISSED.set(false);
+            assert_ne!(SetTimer(Some(hwnd), 1, 600, None), 0);
+            let cmd = menu::track(hwnd, build_menu(&st), POINT { x: 20, y: 20 }, TPM_LEFTALIGN, actions);
+            KillTimer(Some(hwnd), 1).unwrap();
+            assert_eq!(cmd, 0);
+            assert_eq!(DISMISSED.get(), gesture.is_some(), "wrong menu dismissal on round {i}");
+            if matches!(i, 0 | 11 | 23 | 35 | 47 | 71) {
+                let p = GetCurrentProcess();
+                println!("round {} {gesture:?} GDI/USER {}/{}", i + 1, GetGuiResources(p, GR_GDIOBJECTS), GetGuiResources(p, GR_USEROBJECTS));
+            }
+        }
+        DestroyWindow(strip).unwrap();
         DestroyWindow(hwnd).unwrap();
         UnregisterClassW(class, Some(instance)).unwrap();
     }

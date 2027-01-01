@@ -7,7 +7,7 @@ use crate::widgets::Kind;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Icon {
     Cpu, Gpu, Npu, Mem, Disk, Net, Battery,
-    Gear, Strip, Power, Pulse, Info, Close, File, Reload,
+    Gear, Strip, Power, Shield, Pulse, Info, Close, File, Reload,
     Labels, Accent, Outline, Font, ChartWidth, BarWidth, Processes, Position,
     Interval, ProcInterval, Theme, Style, Opacity, Temperature, Animation, Language,
 }
@@ -129,6 +129,11 @@ impl Icon {
             Self::Strip => &[
                 Rect(1.5, 2.5, 14.5, 11.5, 1.5), Path(&[(5.5, 13.5), (10.5, 13.5)]), Path(&[(8.0, 11.5), (8.0, 13.5)]),
             ],
+            Self::Shield => &[
+                Path(&[(8.0, 1.5), (14.0, 3.5), (13.5, 9.0), (12.0, 11.5), (8.0, 14.5),
+                    (4.0, 11.5), (2.5, 9.0), (2.0, 3.5), (8.0, 1.5)]),
+                Path(&[(8.0, 1.5), (8.0, 14.5)]), Path(&[(2.5, 7.5), (13.5, 7.5)]),
+            ],
             Self::Power => &[
                 Path(&[(7.5, 1.5), (7.5, 7.5)]),
                 Path(&[
@@ -241,7 +246,7 @@ mod tests {
     #[test]
     fn icons_are_distinct_and_respect_bounds_and_opacity() {
         let icons = [
-            Cpu, Gpu, Npu, Mem, Disk, Net, Battery, Gear, Strip, Power, Pulse, Info, Close, File, Reload,
+            Cpu, Gpu, Npu, Mem, Disk, Net, Battery, Gear, Strip, Power, Shield, Pulse, Info, Close, File, Reload,
             Labels, Accent, Outline, Font, ChartWidth, BarWidth, Processes, Position, Interval, ProcInterval,
             Theme, Style, Opacity, Temperature, Animation, Language,
         ];

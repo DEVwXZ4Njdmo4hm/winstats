@@ -1,5 +1,5 @@
 //! Light system facts for the popups, none needing elevation: CPU caches, base / boost clock,
-//! instruction sets and virtualization (read once), memory reserved by the hardware (once), and
+//! virtualization (read once), memory reserved by the hardware (once), and
 //! the page file use (read while the popup is open).
 
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
@@ -9,51 +9,64 @@ use windows::Win32::System::Threading::{IsProcessorFeaturePresent, PROCESSOR_FEA
 
 #[derive(Clone, Debug, Default)]
 pub struct CpuInfo {
-    /// total L1 (data + instruction), L2 and L3 over the whole package, bytes; 0 = unknown
-    pub cache: [u64; 3],
+    /// Total bytes for each level reported by Windows, starting at L1.
+    pub cache: Vec<u64>,
     /// rated clock, MHz
     pub base_mhz: Option<u32>,
     /// maximum boost clock where CPUID reports it (Intel, Skylake and later), MHz
     pub max_mhz: Option<u32>,
-    /// "SSE4.2 · AES · AVX · AVX2 · AVX-512 · SHA": the notable extensions present
-    pub features: String,
-    /// every extension CPUID reports, space separated (the expanded list in the popup)
-    pub all_features: String,
     /// virtualization enabled in firmware; None where Windows cannot tell (Windows 7)
     pub virtualization: Option<bool>,
     /// a hypervisor runs (Hyper-V, VBS, or this is a VM): the firmware switch is hidden then
     pub hypervisor: bool,
 }
 
-pub fn cpu_info() -> CpuInfo {
-    CpuInfo { cache: caches(), base_mhz: base_clock(), max_mhz: boost_clock(), features: features(), all_features: all_features(), virtualization: virtualization(), hypervisor: hypervisor() }
+impl CpuInfo {
+    pub fn last_level_cache(&self) -> Option<u64> {
+        self.cache.iter().rev().copied().find(|&bytes| bytes > 0)
+    }
 }
 
-fn caches() -> [u64; 3] {
-    let mut out = [0u64; 3];
+pub fn cpu_info() -> CpuInfo {
+    CpuInfo { cache: caches(), base_mhz: base_clock(), max_mhz: boost_clock(), virtualization: virtualization(), hypervisor: hypervisor() }
+}
+
+#[test]
+#[ignore = "read the cache topology from the local Windows kernel"]
+fn installed_last_level_cache() {
+    let cpu = cpu_info();
+    let bytes = cpu.last_level_cache().expect("Windows did not report cache sizes");
+    println!("Windows cache levels in bytes: {:?}, LLC: {}", cpu.cache, crate::util::format_bytes(bytes));
+    assert!(bytes > 0);
+}
+
+fn caches() -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut len = 0u32;
+    unsafe { let _ = GetLogicalProcessorInformationEx(RelationCache, None, &mut len); }
+    if len == 0 { return out; }
+    // The returned records vary in size. The full union can be larger than
+    // an individual cache record, so only read the fields present in that record.
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
     unsafe {
-        let mut len = 0u32;
-        let _ = GetLogicalProcessorInformationEx(RelationCache, None, &mut len);
-        if len == 0 {
+        if GetLogicalProcessorInformationEx(RelationCache, Some(buf.as_mut_ptr().cast()), &mut len).is_err() {
             return out;
         }
-        let mut buf = vec![0u8; len as usize];
-        if GetLogicalProcessorInformationEx(RelationCache, Some(buf.as_mut_ptr() as *mut _), &mut len).is_err() {
-            return out;
-        }
-        let mut off = 0usize;
-        while off + 8 <= len as usize {
-            let e = &*(buf.as_ptr().add(off) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX);
-            if e.Size == 0 {
-                break;
-            }
-            if e.Relationship == RelationCache {
-                let c = &e.Anonymous.Cache;
-                if (1..=3).contains(&c.Level) {
-                    out[c.Level as usize - 1] += c.CacheSize as u64;
-                }
-            }
-            off += e.Size as usize;
+    }
+    const LEVEL: usize = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous.Cache.Level);
+    const SIZE: usize = std::mem::offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous.Cache.CacheSize);
+    // Windows x64 is little-endian. Each header contains relationship and size.
+    let mut bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), size_of_val(buf.as_slice())) };
+    bytes = &bytes[..bytes.len().min(len as usize)];
+    while let Some(header) = bytes.first_chunk::<8>() {
+        let size = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        if size < SIZE + 4 || size > bytes.len() { break; }
+        let (record, rest) = bytes.split_at(size);
+        bytes = rest;
+        let level = record[LEVEL] as usize;
+        if level > 0 && record[..4] == RelationCache.0.to_le_bytes() {
+            if level > out.len() { out.resize(level, 0); }
+            out[level - 1] += u64::from(u32::from_le_bytes(record[SIZE..SIZE + 4].try_into().unwrap()));
         }
     }
     out
@@ -114,87 +127,6 @@ fn boost_clock() -> Option<u32> {
     let (_, max, ..) = cpuid(0x16, 0);
     let max = max & 0xFFFF;
     (max > 0).then_some(max)
-}
-
-fn features() -> String {
-    // four at most: the two newest vector extensions, virtualization, the 64-bit mode, then
-    // AES when there is room; named as in the full CPU-Z style list
-    let (max_leaf, vb, vc, vd) = cpuid(0, 0);
-    let intel = [vb, vd, vc].iter().flat_map(|r| r.to_le_bytes()).collect::<Vec<u8>>() == b"GenuineIntel";
-    let (max_ext, ..) = cpuid(0x8000_0000, 0);
-    let (_, _, c1, d1) = cpuid(1, 0);
-    let (_, b7, ..) = if max_leaf >= 7 { cpuid(7, 0) } else { (0, 0, 0, 0) };
-    let (_, _, ce, de) = if max_ext >= 0x8000_0001 { cpuid(0x8000_0001, 0) } else { (0, 0, 0, 0) };
-    let has = |reg: u32, bit: u32| reg >> bit & 1 == 1;
-    let vector = [(b7, 16, "AVX-512"), (b7, 5, "AVX2"), (c1, 28, "AVX"), (c1, 20, "SSE4.2"), (c1, 19, "SSE4.1"), (c1, 9, "SSSE3"), (c1, 0, "SSE3"), (d1, 26, "SSE2"), (d1, 25, "SSE")];
-    let mut v: Vec<&str> = vector.iter().filter(|(r, b, _)| has(*r, *b)).map(|(_, _, n)| *n).take(2).collect();
-    if has(c1, 5) {
-        v.push("VT-x");
-    } else if has(ce, 2) {
-        v.push("AMD-V");
-    }
-    if has(de, 29) {
-        v.push(if intel { "EM64T" } else { "x86-64" });
-    }
-    if has(c1, 25) {
-        v.push("AES");
-    }
-    v.truncate(4);
-    v.join(" · ")
-}
-
-/// The instruction sets exactly as CPU-Z 2.x lists them (its own closed set and order, checked
-/// against cpuz_x64.exe): "MMX, SSE (1, 2, 3, 4.1, 4.2), SSSE3, EM64T, VT-x, AES, AVX, AVX2,
-/// FMA3". The 64-bit mode is EM64T on Intel and x86-64 on AMD and the rest; "(+)" marks AMD's
-/// extended MMX / 3DNow!.
-fn all_features() -> String {
-    let (max_leaf, vb, vc, vd) = cpuid(0, 0);
-    let intel = [vb, vd, vc].iter().flat_map(|r| r.to_le_bytes()).collect::<Vec<u8>>() == b"GenuineIntel";
-    let (max_ext, ..) = cpuid(0x8000_0000, 0);
-    let (_, _, c1, d1) = cpuid(1, 0);
-    let (_, b7, _, d7) = if max_leaf >= 7 { cpuid(7, 0) } else { (0, 0, 0, 0) };
-    let (a71, _, _, d71) = if max_leaf >= 7 { cpuid(7, 1) } else { (0, 0, 0, 0) };
-    let (_, _, ce, de) = if max_ext >= 0x8000_0001 { cpuid(0x8000_0001, 0) } else { (0, 0, 0, 0) };
-    let has = |reg: u32, bit: u32| reg >> bit & 1 == 1;
-    let mut out: Vec<String> = Vec::new();
-    if has(d1, 23) {
-        out.push(if has(de, 22) && !intel { "MMX(+)" } else { "MMX" }.into());
-    }
-    if has(de, 31) {
-        out.push(if has(de, 30) { "3DNow!(+)" } else { "3DNow!" }.into());
-    }
-    let sse: Vec<&str> = [(d1, 25, "1"), (d1, 26, "2"), (c1, 0, "3"), (c1, 19, "4.1"), (c1, 20, "4.2"), (ce, 6, "4A")]
-        .iter()
-        .filter(|(r, b, _)| has(*r, *b))
-        .map(|(_, _, n)| *n)
-        .collect();
-    if !sse.is_empty() {
-        out.push(format!("SSE ({})", sse.join(", ")));
-    }
-    // TSX: restricted transactional memory or hardware lock elision
-    let tsx = (b7 >> 11 | b7 >> 4) & 1;
-    let rest: &[(u32, u32, &str)] = &[
-        (c1, 9, "SSSE3"),
-        (de, 29, if intel { "EM64T" } else { "x86-64" }),
-        (c1, 5, "VT-x"),
-        (ce, 2, "AMD-V"),
-        (c1, 25, "AES"),
-        (c1, 28, "AVX"),
-        (b7, 5, "AVX2"),
-        (a71, 4, "AVX-VNNI"),
-        (b7, 16, "AVX512"),
-        (d71, 19, "AVX10"),
-        (ce, 11, "XOP"),
-        (c1, 12, "FMA3"),
-        (ce, 16, "FMA4"),
-        (tsx, 0, "TSX"),
-        (b7, 29, "SHA"),
-        (d7, 24, "AMX"),
-        (a71, 1, "SM3"),
-        (a71, 2, "SM4"),
-    ];
-    out.extend(rest.iter().filter(|(r, b, _)| has(*r, *b)).map(|(_, _, n)| n.to_string()));
-    out.join(", ")
 }
 
 /// CPUID leaf 1, ECX bit 31: set by every hypervisor for the OS it runs.
