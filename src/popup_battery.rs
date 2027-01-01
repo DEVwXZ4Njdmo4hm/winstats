@@ -4,7 +4,7 @@
 //! Every number says what it is: plain = measured by a sensor, "calc." = derived from measured
 //! values, "—" with "not reported" = the hardware does not tell. See `metrics::powerflow`.
 
-use super::{pct, Action, Hit, Ui};
+use super::{pct, Action, Extra, Hit, Ui};
 use crate::canvas::{Canvas, Color, FontSpec, FW_NORMAL, FW_SEMIBOLD};
 use crate::i18n::{t, tf};
 use crate::metrics::power::{Cell, HistPoint, MeterRole, SourceKind, Telemetry, HIST_STEP};
@@ -93,7 +93,10 @@ pub fn paint_smooth(c: &mut Canvas, a: &FlowAnim, m: &mut FlowMotion, off: (f32,
     // ease-out over the glide
     let k = if m.from.is_some() { (m.since.elapsed().as_secs_f32() / GLIDE_SECS).min(1.0) } else { 1.0 };
     let k = 1.0 - (1.0 - k).powi(3);
-    let mut shown = a.clone();
+    let shown = m.shown.get_or_insert_with(|| a.clone());
+    if (shown.x, shown.y, shown.w, shown.h, shown.bands.len()) != (a.x, a.y, a.w, a.h, a.bands.len()) {
+        shown.clone_from(a);
+    }
     for (i, b) in a.bands.iter().enumerate() {
         m.phases[i] = (m.phases[i] + dt * b.speed).rem_euclid(1.0);
         let g = match m.from.as_ref().and_then(|f| f.bands.get(i)) {
@@ -115,7 +118,6 @@ pub fn paint_smooth(c: &mut Canvas, a: &FlowAnim, m: &mut FlowMotion, off: (f32,
     if k >= 1.0 {
         m.from = None;
     }
-    m.shown = Some(shown);
 }
 
 /// Draw the bands at animation time `secs`.
@@ -155,7 +157,7 @@ fn watts1(w: f32) -> String {
     format!("{w:.1} W")
 }
 
-/// Basic Windows battery readings when the power worker is unavailable.
+/// Use the battery status reported by Windows until the power worker has sampled it.
 fn basic_telemetry(m: &MetricsData) -> Telemetry {
     let mut t = Telemetry::default();
     if let Some(b) = m.battery {
@@ -166,10 +168,10 @@ fn basic_telemetry(m: &MetricsData) -> Telemetry {
     if let Some(d) = m.battery_detail {
         let known = |v: u32| (v > 0).then_some(v);
         t.cells.push(Cell {
-            rate_mw: (d.rate_mw != 0 || m.battery.map_or(false, |b| b.on_ac)).then_some(d.rate_mw),
+            rate_mw: (d.rate_mw != 0 || m.battery.is_some_and(|b| b.on_ac)).then_some(d.rate_mw),
             capacity_mwh: known(d.remaining_mwh),
             full_mwh: known(d.max_mwh),
-            charging: m.battery.map_or(false, |b| b.charging),
+            charging: m.battery.is_some_and(|b| b.charging),
             ..Default::default()
         });
     }
@@ -180,7 +182,7 @@ fn basic_telemetry(m: &MetricsData) -> Telemetry {
 pub(super) fn chart_page(ui: &mut Ui, m: &MetricsData, chart_h: f32) {
     let full_wh = m.power_tel.as_ref().and_then(|tel| {
         let f: u32 = tel.cells.iter().filter_map(|c| c.full_mwh).sum();
-        (f > 0).then(|| f as f32 / 1000.0)
+        (f > 0).then_some(f as f32 / 1000.0)
     });
     let now = m.power_tel.as_ref().map_or(0, |t| t.at_unix);
     // charge 25 %, battery power 35 %, consumption 40 %
@@ -210,37 +212,41 @@ pub fn draw(ui: &mut Ui, m: &MetricsData) {
     };
     ui.title(&title, &state_line(tel, &flow, level));
     let earlier = earlier_reading(tel);
-    let basis = system_basis(tel, &flow, chip(tel).total);
     let has_earlier = earlier.is_some();
     // the flow across the full width; below it two columns: what is measured and learned on
     // the left, what can be set and how it went on the right
     let hw = hw_names(m, tel);
-    diagram(ui, tel, &flow, level, earlier, &hw);
-    ui.space(10.0);
+    let basis = diagram(ui, tel, &flow, level, earlier, &hw);
+    if ui.w >= ui.t.s(560.0) {
+        ui.space(10.0);
+    }
     let full_wh = {
         let f: u32 = tel.cells.iter().filter_map(|c| c.full_mwh).sum();
-        (f > 0).then(|| f as f32 / 1000.0)
+        (f > 0).then_some(f as f32 / 1000.0)
     };
+    let readings_column = |ui: &mut Ui| {
+        readings(ui, tel);
+        note(ui, tel, &flow, basis, has_earlier);
+        if let Some(learning) = &tel.learning {
+            learning_section(ui, learning, tel.on_ac == Some(true));
+        }
+        standby_section(ui, m);
+    };
+    let controls_column = |ui: &mut Ui| {
+        quick_section(ui, m);
+        history(ui, &m.power_history, tel.at_unix, false, full_wh, (64.0, 72.0));
+        draw_history(ui, &m.power_history, tel.at_unix, false, 136.0);
+    };
+    if ui.w < ui.t.s(560.0) {
+        readings_column(ui);
+        controls_column(ui);
+        return;
+    }
     let gap = ui.t.s(24.0);
     let w = (ui.w - gap) / 2;
     let top = ui.y;
-    let h1 = column(ui, 0, w, top, &|ui| {
-        readings(ui, tel);
-        note(ui, tel, &flow, basis, has_earlier);
-        // the passive model on machines that have one: what it has learned and what it still needs
-        if let Some(l) = &tel.learning {
-            learning_section(ui, l, tel.on_ac == Some(true));
-        }
-        standby_section(ui, m);
-        history(ui, &m.power_history, tel.at_unix, false, full_wh, (64.0, 72.0));
-    });
-    // the right column: what can be set
-    let h2 = column(ui, w + gap, w, top, &|ui| {
-        quick_section(ui, m);
-        ui.space(6.0);
-        link(ui, &t("power.open_settings"), "ms-settings:powersleep");
-        draw_history(ui, &m.power_history, tel.at_unix, false, 136.0);
-    });
+    let h1 = column(ui, 0, w, top, &readings_column);
+    let h2 = column(ui, w + gap, w, top, &controls_column);
     ui.y = top + h1.max(h2);
 }
 
@@ -250,45 +256,20 @@ fn column(ui: &mut Ui, x: i32, w: i32, top: i32, f: &dyn Fn(&mut Ui)) -> i32 {
     let mut c = crate::canvas::Canvas::new();
     // as tall as the room left on the popup's canvas (a column cannot draw past it anyway)
     c.resize(w, (ui.c.h - top).max(ui.t.s(200.0)));
-    c.clear();
-    let (hits, tips, used) = {
-        let mut col = Ui {
-            c: &mut c,
-            t: ui.t,
-            w,
-            y: 0,
-            hover: None,
-            pie: None,
-            tips: Vec::new(),
-            hits: Vec::new(),
-            icons: &mut *ui.icons,
-            indent: 0,
-            locks: &mut *ui.locks,
-            frozen: &mut *ui.frozen,
-            expanded: ui.expanded,
-            proc_filter: ui.proc_filter,
-            mem_bar: ui.mem_bar,
-            gpu_by_vram: ui.gpu_by_vram,
-            charts: Vec::new(),
-            last_chart: (0, 0, 0, 0),
-            ages: ui.ages,
-            mouse: ui.mouse.map(|(mx, my)| (mx - x, my - top)),
-            copied: ui.copied.clone(),
-            anim: None,
-            anim_bg: Vec::new(),
-            phase: ui.phase,
-            max_rows: None,
-            flipped: ui.flipped,
-            fold_open: false,
-            fold: Vec::new(),
-            order: ui.order,
-            drag: None,
-            frows: Vec::new(),
-        };
+    let (hits, tips, frows, used) = {
+        let mut col = Ui::new(&mut c, ui.t, w, &mut *ui.icons, &mut *ui.locks, &mut *ui.frozen, ui.expanded, ui.flipped, ui.order);
+        col.kind = ui.kind;
+        col.ages = ui.ages;
+        col.samples = ui.samples;
+        col.mouse = ui.mouse.map(|(mx, my)| (mx - x, my - top));
+        col.copied = ui.copied.clone();
+        col.phase = ui.phase;
+        col.drag = ui.drag.as_ref().map(|(k, y)| (k.clone(), y - top));
         f(&mut col);
-        (col.hits, col.tips, col.y)
+        (col.hits, col.tips, col.frows, col.y)
     };
     ui.c.blit_rect(&c, 0, 0, w, used, x, top);
+    ui.frows.extend(frows.into_iter().map(|(k, y, h)| (k, y + top, h)));
     ui.hits.extend(hits.into_iter().map(|mut h| {
         h.x += x;
         h.y += top;
@@ -309,7 +290,7 @@ fn state_line(tel: &Telemetry, f: &Flow, level: Option<f32>) -> String {
             Some(s) => format!("{} \u{00B7} {}", t("popup.charging"), tf("power.to_full", &[("time", &format_duration(s))])),
             None => t("popup.charging"),
         },
-        Mode::AcIdle if level.map_or(false, |l| l >= 0.995) => t("power.full"),
+        Mode::AcIdle if level.is_some_and(|l| l >= 0.995) => t("power.full"),
         Mode::AcIdle => format!("{} \u{00B7} {}", t("popup.plugged_in"), t("power.not_charging")),
         Mode::AcDischarging => format!("{} \u{00B7} {}", t("popup.plugged_in"), t("popup.discharging")),
         Mode::Battery => match tel.remaining_secs {
@@ -395,7 +376,7 @@ fn chip(tel: &Telemetry) -> Chip {
     let dram = named("_DRAM").unwrap_or(0.0);
     let dram_metered = dram > 0.0;
     // sub-rails beyond the package are counter glitches (as WattFlow also guards)
-    let sane = |v: Option<f32>| v.filter(|w| *w >= 0.0 && package.map_or(true, |p| *w <= p * 1.15));
+    let sane = |v: Option<f32>| v.filter(|w| *w >= 0.0 && package.is_none_or(|p| *w <= p * 1.15));
     let (cores, graphics) = (sane(named("_PP0")), sane(named("_PP1")));
     let total = package.map(|p| p + dram);
     match (package, cores) {
@@ -470,7 +451,7 @@ fn card_frame(ui: &mut Ui, (x, y, w, h): (i32, i32, i32, i32), radius_dip: f32) 
 /// measurement.
 fn node(ui: &mut Ui, rect: (i32, i32, i32, i32), kind: Icon, shown: &Shown, caption: &str, col: Color, value_dip: f32) {
     let (x, y, w, h) = rect;
-    card_frame(ui, rect, 8.0);
+    card_frame(ui, rect, 4.0);
     let fv = ui.font(value_dip, FW_SEMIBOLD);
     let fc = ui.font(9.5, FW_NORMAL);
     let icon_h = ui.t.s(15.0);
@@ -582,7 +563,7 @@ pub fn hw_names(m: &MetricsData, tel: &Telemetry) -> HwNames {
     // the built-in panels the model knows ("ABC1234#UID…")
     let panels: Vec<String> = tel.learning.as_ref().map(|l| l.panels.iter().map(|(id, _, _)| id.split('#').next().unwrap_or(id).to_string()).collect()).unwrap_or_default();
     let screens = match panels.first() {
-        Some(p) if p.len() > 3 => {
+        Some(p) if p.len() > 3 && p.is_char_boundary(3) => {
             let same = panels.iter().all(|x| x == p);
             let one = format!("{} {}", panel_maker(&p[..3]), &p[3..]);
             if same && panels.len() > 1 { format!("{}\u{00D7} {one}", panels.len()) } else { one }
@@ -592,35 +573,30 @@ pub fn hw_names(m: &MetricsData, tel: &Telemetry) -> HwNames {
     HwNames { cpu: short_hw(&m.cpu_name), gpu, dgpus, ram, ssd, wifi, screens }
 }
 
-/// A component card in the third column: dot and name, what it is below, the value right.
-fn part_card(ui: &mut Ui, rect: (i32, i32, i32, i32), name: &str, role: &str, shown: &Shown, col: Color) {
+/// A component card in the third column: a mark in the colour of its band, what it is, and under
+/// that the value with what kind of value it is and the hardware's name.
+fn part_card(ui: &mut Ui, rect: (i32, i32, i32, i32), what: &str, detail: &str, shown: &Shown, col: Color) {
     let (x, y, w, h) = rect;
-    card_frame(ui, rect, 6.0);
-    let pad = ui.t.s(7.0);
-    let fn_ = ui.font(9.5, FW_SEMIBOLD);
-    let fr = ui.font(8.0, FW_NORMAL);
+    card_frame(ui, rect, 4.0);
+    let f = ui.font(9.5, FW_SEMIBOLD);
     let fv = ui.font(12.5, FW_SEMIBOLD);
-    let fq = ui.font(7.5, FW_NORMAL);
-    // the value right, its quality tag under it
+    let (_, lh) = ui.c.measure_text("Xg", f);
     let (vw, vh) = ui.c.measure_text(&shown.value, fv);
-    let qh = shown.quality.as_ref().map_or(0, |q| ui.c.measure_text(q, fq).1);
-    let vtop = y + (h - vh - qh).max(0) / 2;
-    ui.c.draw_text(&shown.value, x + w - pad - vw, vtop, fv, if shown.dim { ui.t.dim } else { ui.t.text });
-    if let Some(q) = &shown.quality {
-        let qw = ui.c.measure_text(q, fq).0;
-        ui.c.draw_text(q, x + w - pad - qw, vtop + vh, fq, ui.t.dim.alpha(0.8));
-    }
-    // name and role left
-    let (_, nh) = ui.c.measure_text("Xg", fn_);
-    let rh = if role.is_empty() { 0 } else { ui.c.measure_text("Xg", fr).1 };
-    let top = y + (h - nh - rh).max(0) / 2;
-    let dot = ui.t.s(3.0) as f32;
-    ui.c.fill_circle((x + pad) as f32 + dot, top as f32 + nh as f32 / 2.0, dot, if shown.watts.is_some() { col } else { col.alpha(0.4) });
-    let lx = x + pad + ui.t.s(10.0);
-    let maxw = x + w - pad - vw - ui.t.s(8.0) - lx;
-    ui.clipped(name, lx, top, maxw, fn_, ui.t.text);
-    if !role.is_empty() {
-        ui.clipped(role, lx, top + nh, maxw, fr, ui.t.dim);
+    let top = y + (h - lh - vh) / 2;
+    let bar = ui.t.s(3.0);
+    let bh = (h - ui.t.s(20.0)).max(ui.t.s(14.0));
+    ui.c.fill_round_rect(x + ui.t.s(11.0), y + (h - bh) / 2, bar, bh, bar as f32 / 2.0, if shown.watts.is_some() { col } else { col.alpha(0.4) });
+    let lx = x + ui.t.s(23.0);
+    let maxw = x + w - ui.t.s(8.0) - lx;
+    ui.clipped(what, lx, top, maxw, f, ui.t.dim);
+    ui.c.draw_text(&shown.value, lx, top + lh, fv, if shown.dim && shown.watts.is_none() { ui.t.dim } else { ui.t.text });
+    let more: Vec<&str> = [shown.quality.as_deref().unwrap_or(""), detail].into_iter().filter(|s| !s.is_empty()).collect();
+    if !more.is_empty() {
+        let mx = lx + vw + ui.t.s(4.0);
+        let fd = ui.font(if detail.is_empty() { 7.5 } else { 8.0 }, FW_NORMAL);
+        let text = format!("\u{00B7} {}", more.join(" \u{00B7} "));
+        let dh = ui.c.measure_text(&text, fd).1;
+        ui.clipped(&text, mx, top + lh + (vh - dh) / 2, x + w - ui.t.s(8.0) - mx, fd, ui.t.dim);
     }
 }
 
@@ -680,8 +656,10 @@ fn part_colors(light: bool) -> [Color; 6] {
     }
 }
 
-fn diagram(ui: &mut Ui, tel: &Telemetry, f: &Flow, level: Option<f32>, earlier: Option<(f32, String)>, hw: &HwNames) {
-    let p = palette(ui.t.light);
+/// Render the power flow and report which reading the explanatory note refers to.
+fn diagram(ui: &mut Ui, tel: &Telemetry, f: &Flow, level: Option<f32>, earlier: Option<(f32, String)>, hw: &HwNames) -> SystemBasis {
+    let light = ui.t.light;
+    let p = palette(light);
     let chip = chip(tel);
     let dgpu_w: f32 = hw.dgpus.iter().filter_map(|d| d.2).sum();
     let basis = match system_basis(tel, f, chip.total) {
@@ -726,9 +704,9 @@ fn diagram(ui: &mut Ui, tel: &Telemetry, f: &Flow, level: Option<f32>, earlier: 
             _ => Shown::unknown(),
         }),
     };
-    let pc = part_colors(ui.t.light);
-    // (name, what it is, value, colour, tooltip); the name is the hardware where it is known
-    let named = |hwname: &str, role: String| if hwname.is_empty() { (role, String::new()) } else { (hwname.to_string(), role) };
+    let pc = part_colors(light);
+    // (what it is, which one or what it holds, value, colour, tooltip)
+    let named = |hwname: &str, role: String| (role, hwname.to_string());
     // the rest of the machine: what it holds on this one
     let others: Vec<&str> = [hw.ram.as_str(), hw.ssd.as_str(), hw.wifi.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
     let others = others.join(" \u{00B7} ");
@@ -758,8 +736,8 @@ fn diagram(ui: &mut Ui, tel: &Telemetry, f: &Flow, level: Option<f32>, earlier: 
             (None, Some(0)) => Shown { value: t("power.dgpu_awake"), quality: Some(t("power.not_read")), dim: true, watts: None },
             _ => Shown::unknown(),
         };
-        let green = if ui.t.light { Color::rgb(0x3E, 0x7A, 0x00) } else { Color::rgb(0x8C, 0xD1, 0x3C) };
-        parts.push((name.clone(), t("power.role_dgpu"), shown, green, t("power.tip_dgpu")));
+        let green = if light { Color::rgb(0x3E, 0x7A, 0x00) } else { Color::rgb(0x8C, 0xD1, 0x3C) };
+        parts.push((t("power.role_dgpu"), name.clone(), shown, green, t("power.tip_dgpu")));
     }
     if let Some(r) = rest {
         // once learned: the screens and the conversion losses as the model has them, the rest up
@@ -787,6 +765,10 @@ fn diagram(ui: &mut Ui, tel: &Telemetry, f: &Flow, level: Option<f32>, earlier: 
         }
     }
 
+    if !parts.is_empty() && ui.w < ui.t.s(560.0) {
+        narrow_diagram(ui, &system, &parts);
+        return basis;
+    }
     let three = !parts.is_empty();
     // the diagram grows with the number of parts (a card needs about 40 DIP)
     let h = if three { ui.t.s(176.0).max(ui.t.s(40.0) * parts.len() as i32 + ui.t.s(6.0) * (parts.len() as i32 - 1)) } else { ui.t.s(132.0) };
@@ -868,6 +850,47 @@ fn diagram(ui: &mut Ui, tel: &Telemetry, f: &Flow, level: Option<f32>, earlier: 
         ui.anim = Some(a);
     }
     ui.y = top + h;
+    basis
+}
+
+/// The parts beside one box with the total: the diagram where three columns have no room.
+fn narrow_diagram(ui: &mut Ui, system: &Shown, parts: &[(String, String, Shown, Color, String)]) {
+    ui.card(|ui| {
+        let s = |v: f32| ui.t.s(v);
+        let row = s(20.0);
+        let h = (row * parts.len() as i32).max(s(90.0));
+        let row = h / parts.len() as i32;
+        let (x0, top, w) = (ui.x0, ui.y + s(3.0), ui.w);
+        let (bw, bh, lw) = (s(64.0), s(80.0), s(162.0));
+        let by = top + (h - bh) / 2;
+        ui.c.stroke_round_rect_r(x0, by, bw, bh, s(4.0) as f32, ui.t.text.alpha(0.35));
+        let fv = ui.font(12.5, FW_SEMIBOLD);
+        let (vw, vh) = ui.c.measure_text(&system.value, fv);
+        ui.clipped(&system.value, x0 + ((bw - vw) / 2).max(s(3.0)), by + (bh - vh) / 2, bw - s(6.0), fv, ui.t.text);
+        let x1 = x0 + w - lw;
+        let (f, fb) = (ui.font(9.5, FW_NORMAL), ui.font(10.5, FW_SEMIBOLD));
+        let mut l = Vec::new();
+        for (i, (what, _, shown, col, tip)) in parts.iter().enumerate() {
+            let y = top + row * i as i32;
+            let (vw, th) = ui.c.measure_text(&shown.value, fb);
+            let ty = y + (row - th) / 2;
+            ui.c.fill_round_rect(x1 + s(2.0), y + s(4.0), s(3.0), row - s(8.0), s(1.5) as f32, *col);
+            ui.c.draw_text(&shown.value, x0 + w - vw, ty, fb, ui.t.text);
+            ui.clipped(what, x1 + s(9.0), ty, lw - vw - s(13.0), f, ui.t.text);
+            ui.tips_for_rect(x1, y, lw, row, tip.clone());
+            l.push(Link { to_mid: (y + row / 2) as f32, watts: shown.watts, color: *col, reverse: false, soft: shown.dim });
+        }
+        let total: f32 = parts.iter().filter_map(|p| p.2.watts).sum();
+        let gaps = s(3.0) as f32 * parts.len() as f32;
+        let mut bands = Vec::new();
+        let max_t = row as f32 * 0.8;
+        let biggest = parts.iter().filter_map(|p| p.2.watts).fold(0.1f32, f32::max);
+        let px = ((bh as f32 - gaps).max(4.0) / total.max(0.1)).min(max_t / biggest);
+        links(ui, (x0 + bw) as f32, x1 as f32, (by + bh / 2) as f32, &l, px, max_t, &mut bands);
+        let a = FlowAnim { x: x0, y: top, w, h, bands };
+        paint_bands(ui.c, &a, 0.0);
+        ui.y = top + h + ui.t.s(4.0);
+    });
 }
 
 /// Label | small tag | value, the tag naming calculated values.
@@ -876,76 +899,66 @@ fn row(ui: &mut Ui, label: &str, tag: Option<&str>, value: &str) {
 }
 
 fn readings(ui: &mut Ui, tel: &Telemetry) {
+    let text = ui.t.text;
     let calc = t("power.calculated");
     if tel.at_unix > 0 {
-        row(ui, &t("power.read_at"), None, &clock(tel.at_unix));
+        ui.frow("battery.read_at", false, &t("power.read_at"), &clock(tel.at_unix), text);
     }
     if let Some(mv) = tel.voltage_mv() {
-        row(ui, &t("power.voltage"), None, &format!("{:.2} V", mv as f32 / 1000.0));
+        ui.frow("battery.voltage", true, &t("power.voltage"), &format!("{:.2} V", mv as f32 / 1000.0), text);
     }
     if let Some(ma) = tel.current_ma() {
-        row(ui, &t("power.current"), Some(&calc), &format!("{:.2} A", ma as f32 / 1000.0));
+        ui.frow_x("battery.current", true, &t("power.current"), &format!("{:.2} A", ma as f32 / 1000.0), text, Extra::Tag(calc, String::new()));
     }
     if let (Some(now), Some(full)) = (tel.capacity_mwh(), tel.full_mwh()) {
-        row(ui, &t("popup.capacity"), None, &format!("{:.1} / {:.1} Wh", now as f32 / 1000.0, full as f32 / 1000.0));
+        ui.frow("battery.capacity", true, &t("popup.capacity"), &format!("{:.1} / {:.1} Wh", now as f32 / 1000.0, full as f32 / 1000.0), text);
     }
     if let (Some(h), Some(design)) = (tel.health(), tel.design_mwh()) {
-        let start = ui.y;
-        row(ui, &t("power.health"), None, &format!("{} \u{00B7} {:.1} Wh", pct(h), design as f32 / 1000.0));
-        ui.hover_tip(start, t("power.health_tip"));
+        ui.frow_x("battery.health", true, &t("power.health"), &format!("{} \u{00B7} {:.1} Wh", pct(h), design as f32 / 1000.0), text, Extra::Tip(t("power.health_tip")));
     }
     if let Some(c) = tel.cycles() {
-        row(ui, &t("popup.cycles"), None, &c.to_string());
+        ui.frow("battery.cycles", true, &t("popup.cycles"), &c.to_string(), text);
     }
     if let Some(c) = tel.temp_c() {
-        let text = if ui.t.temp_f { format!("{:.0} \u{00B0}F", c * 9.0 / 5.0 + 32.0) } else { format!("{c:.0} \u{00B0}C") };
-        row(ui, &t("power.temperature"), None, &text);
+        let temp = if ui.t.temp_f { format!("{:.0} \u{00B0}F", c * 9.0 / 5.0 + 32.0) } else { format!("{c:.0} \u{00B0}C") };
+        ui.frow("battery.temperature", true, &t("power.temperature"), &temp, text);
     }
     if let Some((kind, max_ma)) = tel.source {
-        let mut text = match kind {
+        let mut value = match kind {
             SourceKind::Ac => t("power.source_ac"),
             SourceKind::Usb => t("power.source_usb"),
             SourceKind::Wireless => t("power.source_wireless"),
         };
         if let Some(ma) = max_ma {
-            text.push_str(&format!(" \u{00B7} {}", tf("power.max_current", &[("a", &format!("{:.2}", ma as f32 / 1000.0))])));
+            value.push_str(&format!(" \u{00B7} {}", tf("power.max_current", &[("a", &format!("{:.2}", ma as f32 / 1000.0))])));
         }
-        row(ui, &t("power.charger"), None, &text);
+        ui.frow("battery.charger", true, &t("power.charger"), &value, text);
     }
     // energy meters: shown on their own, never folded into the flows above
     for mc in if tel.meters_avg.is_empty() { &tel.meters } else { &tel.meters_avg } {
-        let label = match mc.role {
-            MeterRole::Platform => t("power.platform"),
-            MeterRole::CpuPackage => t("power.cpu_package"),
+        let (key, label) = match mc.role {
+            MeterRole::Platform => ("battery.platform", t("power.platform")),
+            MeterRole::CpuPackage => ("battery.cpu_package", t("power.cpu_package")),
             MeterRole::Other => continue,
         };
-        let start = ui.y;
-        row(ui, &label, Some("EMI"), &watts(mc.watts));
-        ui.hover_tip(start, tf("power.meter_tip", &[("name", &mc.name)]));
+        ui.frow_x(key, true, &label, &watts(mc.watts), text, Extra::Tag("EMI".into(), tf("power.meter_tip", &[("name", &mc.name)])));
     }
-    let start = ui.y;
-    let on = tel.saver;
-    let value = if on { t("power.on") } else { t("power.off") };
-    let f = ui.font(11.0, FW_NORMAL);
-    let (vw, h) = ui.c.measure_text(&value, f);
-    ui.clipped(&t("power.energy_saver"), 0, ui.y, ui.w - vw - ui.t.s(8.0), f, ui.t.dim);
-    ui.c.draw_text(&value, ui.w - vw, ui.y, f, if on { palette(ui.t.light).discharge } else { ui.t.text });
-    ui.y += h + ui.t.s(3.0);
-    ui.clickable(start, Action::OpenUri("ms-settings:batterysaver".into()));
-    ui.hover_tip(start, t("power.open_settings"));
+    let value = if tel.saver { t("power.on") } else { t("power.off") };
+    let color = if tel.saver { palette(ui.t.light).discharge } else { text };
+    ui.frow_x("battery.saver", true, &t("power.energy_saver"), &value, color, Extra::Link("ms-settings:batterysaver", t("power.open_settings")));
+    ui.fold_card("more:battery");
     if let Some(cell) = tel.cells.first() {
         let parts: Vec<String> = [cell.name.clone(), cell.manufacturer.clone(), cell.chemistry.clone()].into_iter().filter(|s| !s.is_empty()).collect();
         if !parts.is_empty() {
-            let mut text = parts.join(" \u{00B7} ");
+            let mut line = parts.join(" \u{00B7} ");
             if tel.cells.len() > 1 {
-                text.push_str(&format!(" (+{})", tel.cells.len() - 1));
+                line.push_str(&format!(" (+{})", tel.cells.len() - 1));
             }
-            ui.info_row(&[(text, None)], "", ui.t.dim);
+            ui.info_row(&[(line, None)], "", ui.t.dim);
         }
     }
 }
 
-/// What the diagram can and cannot tell on this machine, in one sentence.
 /// What the System card stands on, in one sentence.
 fn note(ui: &mut Ui, tel: &Telemetry, f: &Flow, basis: SystemBasis, earlier: bool) {
     let key = match f.mode {
@@ -959,7 +972,7 @@ fn note(ui: &mut Ui, tel: &Telemetry, f: &Flow, basis: SystemBasis, earlier: boo
     };
     ui.space(4.0);
     let f = ui.font(9.5, FW_NORMAL);
-    wrap(ui, &t(key), f, ui.t.dim.alpha(0.85));
+    wrap(ui, &t(key), f, ui.t.dim);
 }
 
 /// readings older than this are not shown: the load has surely changed
@@ -1005,7 +1018,7 @@ fn cjk_tokens(text: &str) -> Vec<&str> {
 }
 
 /// Dim text word-wrapped across the full width.
-fn wrap(ui: &mut Ui, text: &str, f: FontSpec, color: Color) {
+pub(super) fn wrap(ui: &mut Ui, text: &str, f: FontSpec, color: Color) {
     let mut line = String::new();
     let cjk = text.chars().any(|c| (c as u32) >= 0x2E80);
     let tokens = if cjk { cjk_tokens(text) } else { text.split(' ').collect() };
@@ -1015,12 +1028,12 @@ fn wrap(ui: &mut Ui, text: &str, f: FontSpec, color: Color) {
         if line.is_empty() || ui.c.measure_text(&candidate, f).0 <= ui.w {
             line = candidate;
         } else {
-            ui.y += ui.c.draw_text(&line, 0, ui.y, f, color).1;
+            ui.y += ui.c.draw_text(&line, ui.x0, ui.y, f, color).1;
             line = word.trim_start().to_string();
         }
     }
     if !line.is_empty() {
-        ui.y += ui.c.draw_text(&line, 0, ui.y, f, color).1;
+        ui.y += ui.c.draw_text(&line, ui.x0, ui.y, f, color).1;
     }
     ui.space(2.0);
 }
@@ -1035,11 +1048,11 @@ fn clock(at_unix: u64) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
 }
 
-/// A right-aligned accent link.
+/// An accent link to the Windows power settings.
 fn link(ui: &mut Ui, text: &str, uri: &str) {
     let f = ui.font(10.5, FW_NORMAL);
     let start = ui.y;
-    let (_, h) = ui.c.draw_text(text, 0, ui.y, f, ui.t.accent);
+    let (_, h) = ui.c.draw_text(text, ui.x0, ui.y, f, ui.t.accent);
     ui.y += h + ui.t.s(2.0);
     ui.clickable(start, Action::OpenUri(uri.to_string()));
 }
@@ -1049,36 +1062,44 @@ fn link(ui: &mut Ui, text: &str, uri: &str) {
 /// A small dim caption above a control.
 fn caption(ui: &mut Ui, text: &str) {
     let f = ui.font(10.0, FW_NORMAL);
-    let (_, h) = ui.c.draw_text_clipped(text, 0, ui.y, ui.w, f, ui.t.dim);
+    let (_, h) = ui.c.draw_text_clipped(text, ui.x0, ui.y, ui.w, f, ui.t.text);
     ui.y += h + ui.t.s(3.0);
 }
 
 /// Keep awake, screen-off timeouts.
 fn quick_section(ui: &mut Ui, m: &MetricsData) {
-    use super::cards::segmented;
+    use super::cards::{segmented, switch};
     use crate::metrics::quick::{minutes, SCREEN_CHOICES};
     ui.section(&t("power.quick_title"));
-    caption(ui, &t("power.awake_title"));
-    segmented(ui, &[
-        (t("power.off"), !m.keep_awake, Some(Action::KeepAwake(false)), t("power.awake_tip")),
-        (t("power.on"), m.keep_awake, Some(Action::KeepAwake(true)), t("power.awake_tip")),
-    ]);
-    ui.space(4.0);
-    if let Some((ac, dc)) = m.screen_off {
-        for (on_ac, cur, key) in [(true, ac, "power.screen_ac"), (false, dc, "power.screen_dc")] {
-            let mut cap = t(key);
-            if !SCREEN_CHOICES.contains(&cur) {
-                cap = format!("{cap} \u{00B7} {}", tf("power.screen_now", &[("min", &minutes(cur).to_string())]));
+    ui.card(|ui| {
+        let start = ui.y;
+        let f = ui.font(10.0, FW_NORMAL);
+        let h = ui.t.s(24.0);
+        let th = ui.c.measure_text("Xg", f).1;
+        let sw = ui.t.s(40.0);
+        ui.clipped(&t("power.awake_title"), ui.x0, start + (h - th) / 2, ui.w - sw - ui.t.s(8.0), f, ui.t.text);
+        switch(ui.c, ui.t, ui.x0 + ui.w - sw, start + (h - ui.t.s(20.0)) / 2, m.keep_awake, false);
+        ui.y = start + h;
+        ui.clickable(start, Action::KeepAwake(!m.keep_awake));
+        ui.hover_tip(start, t("power.awake_tip"));
+        ui.space(4.0);
+        if let Some((ac, dc)) = m.screen_off {
+            for (on_ac, cur, key) in [(true, ac, "power.screen_ac"), (false, dc, "power.screen_dc")] {
+                let mut cap = t(key);
+                if !SCREEN_CHOICES.contains(&cur) {
+                    cap = format!("{cap} \u{00B7} {}", tf("power.screen_now", &[("min", &minutes(cur).to_string())]));
+                }
+                caption(ui, &cap);
+                let items: Vec<(String, bool, Option<Action>, String)> = SCREEN_CHOICES
+                    .iter()
+                    .map(|s| (if *s == 0 { t("power.never") } else { minutes(*s).to_string() }, *s == cur, Some(Action::ScreenOff(on_ac, *s)), t("power.screen_tip")))
+                    .collect();
+                segmented(ui, &items);
+                ui.space(2.0);
             }
-            caption(ui, &cap);
-            let items: Vec<(String, bool, Option<Action>, String)> = SCREEN_CHOICES
-                .iter()
-                .map(|s| (if *s == 0 { t("power.never") } else { minutes(*s).to_string() }, *s == cur, Some(Action::ScreenOff(on_ac, *s)), t("power.screen_tip")))
-                .collect();
-            segmented(ui, &items);
-            ui.space(2.0);
         }
-    }
+    });
+    link(ui, &t("power.open_settings"), "ms-settings:powersleep");
 }
 
 /// Battery lost during the last standbys on battery.
@@ -1093,15 +1114,17 @@ fn standby_section(ui: &mut Ui, m: &MetricsData) {
         ui.y += ui.t.s(4.0);
         return;
     }
-    for e in m.sleeps.iter().rev().take(4) {
-        let label = format!("{} \u{2192} {} \u{00B7} {}", &clock(e.from)[..5], &clock(e.to)[..5], format_duration(e.secs().min(u32::MAX as u64) as u32));
-        let mut value = format!("\u{2212}{:.0} %", e.lost_pct());
-        if let Some(w) = e.avg_w() {
-            value = format!("{value} \u{00B7} {}", watts(w));
+    ui.card(|ui| {
+        for e in m.sleeps.iter().rev().take(4) {
+            let label = format!("{} \u{2192} {} \u{00B7} {}", &clock(e.from)[..5], &clock(e.to)[..5], format_duration(e.secs().min(u32::MAX as u64) as u32));
+            let mut value = format!("\u{2212}{:.0} %", e.lost_pct());
+            if let Some(w) = e.avg_w() {
+                value = format!("{value} \u{00B7} {}", watts(w));
+            }
+            row(ui, &label, None, &value);
         }
-        row(ui, &label, None, &value);
-    }
-    wrap(ui, &t("power.standby_note"), f, ui.t.dim.alpha(0.8));
+    });
+    wrap(ui, &t("power.standby_note"), f, ui.t.dim);
     ui.y += ui.t.s(4.0);
 }
 
@@ -1109,7 +1132,7 @@ fn standby_section(ui: &mut Ui, m: &MetricsData) {
 
 /// "≥ 7 min": whole minutes, rounded up.
 fn minutes_up(secs: u32) -> String {
-    ((secs + 59) / 60).max(1).to_string()
+    secs.div_ceil(60).max(1).to_string()
 }
 
 /// How far the passive model has come: measurements collected, what each screen still needs,
@@ -1118,66 +1141,68 @@ fn learning_section(ui: &mut Ui, l: &crate::metrics::powermodel::Learning, on_ac
     let p = palette(ui.t.light);
     ui.section(&t("power.model_title"));
     // learned: one line, the details on a click
-    if l.ready {
-        let open = ui.expanded.contains("model");
-        let acc = match l.rms {
-            Some(r) => tf("power.model_accuracy", &[("w", &format!("{r:.1}"))]),
-            None => t("power.model_unchecked"),
-        };
-        let line = tf("power.model_done", &[("n", &l.n.to_string()), ("acc", &acc)]);
-        let f = ui.font(10.5, FW_NORMAL);
-        let start = ui.y;
-        let fl = ui.font(9.5, FW_NORMAL);
-        let link = t(if open { "popup.less" } else { "power.model_details" });
-        let lw = ui.c.measure_text(&link, fl).0;
-        let available = ui.w - lw - ui.t.s(6.0);
-        let f = if ui.c.measure_text(&line, f).0 <= available { f } else { fl };
-        let (_, h) = ui.clipped(&line, 0, ui.y, available, f, p.charge);
-        ui.c.draw_text(&link, ui.w - lw, ui.y + ui.t.s(1.0), fl, ui.t.accent);
-        ui.y += h + ui.t.s(5.0);
-        ui.clickable(start, Action::Expand("model".into()));
-        if !open {
-            return;
+    let mut open = true;
+    ui.card(|ui| {
+        if l.ready {
+            open = ui.expanded.contains("model");
+            let acc = match l.rms {
+                Some(r) => tf("power.model_accuracy", &[("w", &format!("{r:.1}"))]),
+                None => t("power.model_unchecked"),
+            };
+            let line = tf("power.model_done", &[("n", &l.n.to_string()), ("acc", &acc)]);
+            let f = ui.font(10.5, FW_NORMAL);
+            let start = ui.y;
+            let chev = ui.t.s(12.0);
+            let available = ui.w - chev - ui.t.s(8.0);
+            let f = if ui.c.measure_text(&line, f).0 <= available { f } else { ui.font(9.5, FW_NORMAL) };
+            let (_, h) = ui.clipped(&line, ui.x0, ui.y, available, f, p.charge);
+            ui.chevron(ui.x0 + ui.w - chev, ui.y + h / 2, open, ui.t.dim);
+            ui.y += h + ui.t.s(5.0);
+            ui.clickable(start, Action::Expand("model".into()));
+            if !open {
+                return;
+            }
         }
-    }
-    // collected / needed in all (the target grows when a screen still needs its states)
-    let total = (l.n + l.points_needed).max(l.min_points);
-    let frac = if l.ready { 1.0 } else { l.n as f32 / total as f32 };
-    let col = if l.ready { p.charge } else { ui.t.accent };
-    // once learned, the counts keep going: shown as they are, without the target
-    let count = if l.ready { l.n.to_string() } else { format!("{}/{}", l.n.min(total), total) };
-    ui.bar_row(&t("power.measurements"), frac, &count, col);
-    for (i, (_, on, off)) in l.panels.iter().enumerate() {
-        let need = l.min_per_state;
-        let f = (on.min(&need) + off.min(&need)) as f32 / (2 * need) as f32;
-        let value = if *on >= need && *off >= need {
-            tf("power.on_off_done", &[("on", &on.to_string()), ("off", &off.to_string())])
-        } else {
-            tf("power.on_off", &[("on", &on.min(&need).to_string()), ("off", &off.min(&need).to_string()), ("need", &need.to_string())])
+        // collected / needed in all (the target grows when a screen still needs its states)
+        let total = (l.n + l.points_needed).max(l.min_points);
+        let frac = if l.ready { 1.0 } else { l.n as f32 / total as f32 };
+        let col = if l.ready { p.charge } else { ui.t.accent };
+        // once learned, the counts keep going: shown as they are, without the target
+        let count = if l.ready { l.n.to_string() } else { format!("{}/{}", l.n.min(total), total) };
+        ui.bar_row(&t("power.measurements"), frac, &count, col);
+        for (i, (_, on, off)) in l.panels.iter().enumerate() {
+            let need = l.min_per_state;
+            let f = (on.min(&need) + off.min(&need)) as f32 / (2 * need) as f32;
+            let value = if *on >= need && *off >= need {
+                tf("power.on_off_done", &[("on", &on.to_string()), ("off", &off.to_string())])
+            } else {
+                tf("power.on_off", &[("on", &on.min(&need).to_string()), ("off", &off.min(&need).to_string()), ("need", &need.to_string())])
+            };
+            ui.bar_row(&tf("power.screen_n", &[("n", &(i + 1).to_string())]), f, &value, if f >= 1.0 { p.charge } else { ui.t.accent });
+        }
+        let accuracy = match l.rms {
+            Some(e) => tf("power.accuracy_value", &[("err", &format!("{e:.1}")), ("n", &l.checks.to_string())]),
+            None => t("power.not_yet"),
         };
-        ui.bar_row(&tf("power.screen_n", &[("n", &(i + 1).to_string())]), f, &value, if f >= 1.0 { p.charge } else { ui.t.accent });
+        let start = ui.y;
+        row(ui, &t("power.accuracy"), None, &accuracy);
+        ui.hover_tip(start, t("power.accuracy_tip"));
+    });
+    if !open {
+        return;
     }
     // the learning curve: |error| of each new measurement before it was learned
     if l.errors.len() >= 2 {
-        let abs: Vec<f32> = l.errors.iter().map(|e| e.abs()).collect();
-        let scale = abs.iter().cloned().fold(2.0f32, f32::max);
-        let norm: Vec<f32> = abs.iter().map(|v| v / scale).collect();
+        let scale = l.errors.iter().map(|e| e.abs()).fold(2.0f32, f32::max);
+        let norm: Vec<f32> = l.errors.iter().map(|e| e.abs() / scale).collect();
         ui.space(2.0);
         let (x, y, w, h) = ui.chart_box(34.0);
-        let lw = ui.t.s(1.5) as f32;
-        ui.c.area_chart(x, y, w, h, &norm, ui.t.accent, ui.t.style.chart_fill(), lw);
-        let recent = abs.iter().rev().take(5).sum::<f32>() / abs.len().min(5) as f32;
+        ui.c.area_chart(x, y, w, h, &norm, ui.t.accent, ui.t.style.chart_fill(), ui.t.s(1.5) as f32);
+        let recent = l.errors.iter().rev().take(5).map(|e| e.abs()).sum::<f32>() / l.errors.len().min(5) as f32;
         let curve = t("power.curve");
         let last = format!("{} \u{00B7} {}", tf("power.recent_err", &[("err", &format!("{recent:.1}"))]), tf("popup.scale", &[("rate", &format!("{scale:.0} W"))]));
         ui.legend(&[(&curve, ui.t.accent), (&last, ui.t.dim.alpha(0.0))]);
     }
-    let accuracy = match l.rms {
-        Some(e) => tf("power.accuracy_value", &[("err", &format!("{e:.1}")), ("n", &l.checks.to_string())]),
-        None => t("power.not_yet"),
-    };
-    let start = ui.y;
-    row(ui, &t("power.accuracy"), None, &accuracy);
-    ui.hover_tip(start, t("power.accuracy_tip"));
     // what to do next
     let mins = minutes_up(l.min_secs);
     let mut hint = if l.ready {
@@ -1203,7 +1228,7 @@ fn learning_section(ui: &mut Ui, l: &crate::metrics::powermodel::Learning, on_ac
     }
     ui.space(2.0);
     let f = ui.font(9.5, FW_NORMAL);
-    wrap(ui, &hint, f, if l.ready { ui.t.dim.alpha(0.85) } else { ui.t.text.alpha(0.9) });
+    wrap(ui, &hint, f, ui.t.dim);
 }
 
 // ---------------------------------------------------------------- history
@@ -1247,44 +1272,35 @@ fn columns(points: &[HistPoint], now: u64, window: u64, w: i32, pick: impl Fn(&H
 
 /// Section header with the 1 h / 6 h / 24 h range buttons on the right.
 fn range_header(ui: &mut Ui, title: &str, hours: u32, big: bool) {
+    let opts: &[u32] = if big { &[0, 1, 6, 24, 72, 168] } else { &[1, 6, 24] };
+    let strip: Vec<(String, bool, Action)> = opts
+        .iter()
+        .map(|&opt| {
+            let label = match opt {
+                0 => t("power.since_unplug"),
+                h if h >= 48 => tf("power.days", &[("n", &(h / 24).to_string())]),
+                h => tf("power.hours", &[("n", &h.to_string())]),
+            };
+            (label, opt == hours, Action::BatteryRange(opt))
+        })
+        .collect();
     ui.space(10.0);
-    let f = ui.font(9.5, FW_SEMIBOLD);
-    let (tw0, h) = ui.c.draw_text(&title.to_uppercase(), 0, ui.y, f, ui.t.dim);
-    // larger / smaller, next to the title
+    // The segmented selector needs room for its raised edge at every DPI.
+    let h = ui.t.s(20.0);
+    let mut x = ui.segments(ui.x0 + ui.w, ui.y, h, &strip) - ui.t.s(12.0);
     // in the popup: open the charts in their own window (that window has all ranges)
     if !big {
-        let fl = ui.font(9.0, FW_NORMAL);
-        let lx = tw0 + ui.t.s(10.0);
+        let f = ui.font(9.0, FW_NORMAL);
         let link = t("power.chart_bigger");
-        let (lw, _) = ui.c.draw_text(&link, lx, ui.y + ui.t.s(1.0), fl, ui.t.accent);
-        ui.hits.push(Hit { x: lx, y: ui.y, w: lw, h, action: Action::Track });
+        let (lw, lh) = ui.c.measure_text(&link, f);
+        x -= lw;
+        ui.c.draw_text(&link, x, ui.y + (h - lh) / 2, f, ui.t.accent);
+        ui.hits.push(Hit { x, y: ui.y, w: lw, h, action: Action::Track });
+        x -= ui.t.s(8.0);
     }
-    let fb = ui.font(8.5, FW_SEMIBOLD);
-    let (pad_x, gap) = (ui.t.s(6.0), ui.t.s(4.0));
-    let bh = h + ui.t.s(2.0);
-    let by = ui.y - ui.t.s(1.0);
-    let mut x = ui.w;
-    let opts: &[u32] = if big { &[168, 72, 24, 6, 1, 0] } else { &[24, 6, 1] };
-    for &opt in opts {
-        let label = match opt {
-            0 => t("power.since_unplug"),
-            h if h >= 48 => tf("power.days", &[("n", &(h / 24).to_string())]),
-            h => tf("power.hours", &[("n", &h.to_string())]),
-        };
-        let (tw, th) = ui.c.measure_text(&label, fb);
-        let bw = tw + pad_x * 2;
-        x -= bw;
-        let r = ui.t.s(2.5) as f32;
-        let on = opt == hours;
-        if on {
-            ui.c.fill_round_rect(x, by, bw, bh, r, ui.t.text.alpha(0.16));
-        } else {
-            ui.c.stroke_round_rect_r(x, by, bw, bh, r, ui.t.dim.alpha(0.5));
-        }
-        ui.c.draw_text(&label, x + pad_x, by + (bh - th) / 2, fb, if on { ui.t.text } else { ui.t.dim.alpha(0.7) });
-        ui.hits.push(Hit { x, y: by, w: bw, h: bh, action: Action::BatteryRange(opt) });
-        x -= gap;
-    }
+    let f = ui.font(9.5, FW_SEMIBOLD);
+    let th = ui.c.measure_text("Xg", f).1;
+    ui.clipped(title, ui.x0, ui.y + (h - th) / 2, x - ui.x0, f, ui.t.text);
     ui.y += h + ui.t.s(8.0);
 }
 
@@ -1311,7 +1327,8 @@ fn time_ticks(now: u64, window: u64) -> Vec<(u64, String)> {
         _ => 4 * 3600,
     };
     let off = local_offset();
-    let start = now as i64 - window as i64;
+    // Before the first sample there is no clock reference. Negative ticks would wrap to u64.
+    let start = now.saturating_sub(window) as i64;
     let mut at = ((start + off).div_euclid(step) + 1) * step - off;
     let mut out = Vec::new();
     while at < now as i64 {
@@ -1338,7 +1355,7 @@ fn time_grid(ui: &mut Ui, (x, y, w, h): (i32, i32, i32, i32), ticks: &[(u64, Str
 /// A small dim label inside a chart (scale values), left-aligned at (x, y).
 fn chart_label(ui: &mut Ui, text: &str, x: i32, y: i32) {
     let f = ui.font(8.0, FW_NORMAL);
-    ui.c.draw_text(text, x, y, f, ui.t.dim.alpha(0.85));
+    ui.c.draw_text(text, x, y, f, ui.t.dim);
 }
 
 /// The cursor over a chart: a line at the mouse, a dot on the value and "21:34 · 72 %".
@@ -1432,7 +1449,6 @@ pub(super) fn history(ui: &mut Ui, points: &[HistPoint], now: u64, big: bool, fu
 
     // charge level, 0..100 %, with lines at 50 % and the clock times
     let (x, y, w, h) = ui.chart_box(heights.0);
-    ui.c.fill_rect(x + 1, y + h / 2, w - 2, 1, ui.t.dim.alpha(0.15));
     time_grid(ui, (x, y, w, h), &ticks, now, window);
     let level = columns(points, now, window, w, |p| p.level);
     let line_w = ui.t.s(1.5) as f32;
@@ -1452,16 +1468,12 @@ pub(super) fn history(ui: &mut Ui, points: &[HistPoint], now: u64, big: bool, fu
             None => prev = None,
         }
     }
-    let lh = ui.c.measure_text("0", ui.font(8.0, FW_NORMAL)).1;
     chart_label(ui, "100 %", x + ui.t.s(3.0), y + ui.t.s(1.0));
     chart_label(ui, "50 %", x + ui.t.s(3.0), y + h / 2 + ui.t.s(1.0));
-    let _ = lh;
     let charge_col = p.charge;
-    chart_cursor(ui, (x, y, w, h), &level, now, window, &|v| (y + h) as f32 - v.clamp(0.0, 1.0) * h as f32, &|v| pct(v), &|_| charge_col);
+    chart_cursor(ui, (x, y, w, h), &level, now, window, &|v| (y + h) as f32 - v.clamp(0.0, 1.0) * h as f32, &pct, &|_| charge_col);
     let lo_hi = level.iter().flatten().fold(None, |acc: Option<(f32, f32)>, v| Some(acc.map_or((*v, *v), |(a, b)| (a.min(*v), b.max(*v)))));
     let range = lo_hi.map(|(a, b)| format!("{} \u{2013} {}", pct(a), pct(b))).unwrap_or_else(|| t("power.collecting"));
-    let level_label = t("power.level_history");
-    ui.legend(&[(&level_label, p.charge), (&range, ui.t.dim.alpha(0.0))]);
 
     // battery power, signed around a centre line: charging up, discharging down
     let (x, y, w, h) = ui.chart_box(heights.1);
@@ -1499,30 +1511,43 @@ pub(super) fn history(ui: &mut Ui, points: &[HistPoint], now: u64, big: bool, fu
     let (pc, pd) = (p.charge, p.discharge);
     let half = h as f32 / 2.0 - 1.0;
     chart_cursor(ui, (x, y, w, h), &power, now, window, &|v| mid - v / scale * half, &|v| if v >= 0.0 { format!("+{v:.1} W") } else { format!("\u{2212}{:.1} W", -v) }, &|v| if v >= 0.0 { pc } else { pd });
-    // the time axis under both charts
-    let f = ui.font(8.0, FW_NORMAL);
-    let mut last_end = i32::MIN;
-    for (at, label) in &ticks {
-        let (tw, th) = ui.c.measure_text(label, f);
-        let tx = (x + time_x(*at, now, window, w) - tw / 2).clamp(x, x + w - tw);
-        if tx > last_end + ui.t.s(6.0) {
-            ui.c.draw_text(label, tx, ui.y + ui.t.s(1.0), f, ui.t.dim.alpha(0.85));
-            last_end = tx + tw;
-        }
-        let _ = th;
-    }
-    ui.y += ui.c.measure_text("0", f).1 + ui.t.s(5.0);
+    time_axis(ui, x, w, &ticks, now, window);
     let (charge, discharge) = (t("power.charging_series"), t("power.discharging_series"));
-    ui.legend(&[(&charge, p.charge), (&discharge, p.discharge)]);
+    let label = format!("{}: {range}", t("power.level_history"));
+    ui.legend(&[(&charge, pc), (&discharge, pd), (&label, ui.t.dim.alpha(0.0))]);
     if big {
         history_figures(ui, points, now.saturating_sub(window), now, full_wh);
     }
+}
+
+fn average(series: &[Option<f32>]) -> Option<f32> {
+    let (sum, n) = series.iter().flatten().fold((0.0, 0), |(sum, n), &v| (sum + v, n + 1));
+    if n > 0 { Some(sum / n as f32) } else { None }
+}
+
+/// The clock times under a chart.
+fn time_axis(ui: &mut Ui, x: i32, w: i32, ticks: &[(u64, String)], now: u64, window: u64) {
+    let f = ui.font(8.0, FW_NORMAL);
+    let mut last_end = i32::MIN;
+    for (at, label) in ticks {
+        let (tw, _) = ui.c.measure_text(label, f);
+        if tw > w {
+            continue;
+        }
+        let tx = (x + time_x(*at, now, window, w) - tw / 2).clamp(x, x + w - tw);
+        if last_end == i32::MIN || tx > last_end + ui.t.s(6.0) {
+            ui.c.draw_text(label, tx, ui.y + ui.t.s(1.0), f, ui.t.dim);
+            last_end = tx + tw;
+        }
+    }
+    ui.y += ui.c.measure_text("0", f).1 + ui.t.s(5.0);
 }
 
 /// The machine's draw over time, stacked by consumer: the chip parts (measured), screens and
 /// conversion (learned) and the remainder of the total. Where the total is unknown (on AC before
 /// the model has learned) only the metered chip parts are stacked.
 fn draw_history(ui: &mut Ui, points: &[HistPoint], now: u64, big: bool, height: f32) {
+    let ceiling = powerflow::MAX_DRAW_W;
     let now = if now == 0 { points.last().map_or(0, |p| p.at) } else { now };
     let hours = match ui.t.battery_hours {
         h @ (1 | 6 | 24) => h,
@@ -1530,17 +1555,13 @@ fn draw_history(ui: &mut Ui, points: &[HistPoint], now: u64, big: bool, height: 
         _ => 24,
     };
     let window = if hours == 0 { unplugged_at(points).map_or(24 * 3600, |s| now.saturating_sub(s).max(600)) } else { hours as u64 * 3600 };
-    // the title, aligned with the history header on the left
-    ui.space(10.0);
-    let f = ui.font(9.5, FW_SEMIBOLD);
-    let (_, th) = ui.c.draw_text(&t("power.draw_history").to_uppercase(), 0, ui.y, f, ui.t.dim);
-    ui.y += th + ui.t.s(6.0);
+    ui.section(&t("power.draw_history"));
     let ticks = time_ticks(now, window);
     let (x, y, w, h) = ui.chart_box(height);
     // a point drawing more than the machine can (a glitch, or one saved before the ceiling) is
     // left out altogether rather than drawn
-    let sane = move |p: &HistPoint| p.split.total.is_nan() || p.split.total <= powerflow::MAX_DRAW_W;
-    let series: Vec<Vec<Option<f32>>> = (0..6).map(|k| columns(points, now, window, w, move |p| if sane(p) && p.split.parts[k] <= powerflow::MAX_DRAW_W { p.split.parts[k] } else { f32::NAN })).collect();
+    let sane = move |p: &HistPoint| p.split.total.is_nan() || p.split.total <= ceiling;
+    let series: Vec<Vec<Option<f32>>> = (0..6).map(|k| columns(points, now, window, w, move |p| if sane(p) && p.split.parts[k] <= ceiling { p.split.parts[k] } else { f32::NAN })).collect();
     let total = columns(points, now, window, w, move |p| if sane(p) { p.split.total } else { f32::NAN });
     // per column: the stacked sum (the total where known, else what is metered)
     let stack: Vec<Option<f32>> = (0..w as usize)
@@ -1553,7 +1574,6 @@ fn draw_history(ui: &mut Ui, points: &[HistPoint], now: u64, big: bool, height: 
     // the scale follows the highest plausible reading; a glitch above the ceiling stays at the top
     let peak = stack.iter().flatten().fold(0.0f32, |m, v| m.max(*v));
     let scale = ((peak / 5.0).ceil() * 5.0).max(5.0);
-    ui.c.fill_rect(x + 1, y + h / 2, w - 2, 1, ui.t.dim.alpha(0.15));
     time_grid(ui, (x, y, w, h), &ticks, now, window);
     let pc = part_colors(ui.t.light);
     // slot -> colour: cores, graphics, chip rest, screens, conversion, other
@@ -1573,59 +1593,21 @@ fn draw_history(ui: &mut Ui, points: &[HistPoint], now: u64, big: bool, height: 
             cum += v;
         }
     }
-    let lh = ui.c.measure_text("0", ui.font(8.0, FW_NORMAL)).1;
     chart_label(ui, &format!("{scale:.0} W"), x + ui.t.s(3.0), y + ui.t.s(1.0));
     chart_label(ui, &format!("{:.0} W", scale / 2.0), x + ui.t.s(3.0), y + h / 2 + ui.t.s(1.0));
-    let _ = lh;
     let text = ui.t.text;
     chart_cursor(ui, (x, y, w, h), &stack, now, window, &|v| bottom - v * px, &|v| format!("{v:.1} W"), &|_| text);
-    // the time axis
-    let f = ui.font(8.0, FW_NORMAL);
-    let mut last_end = i32::MIN;
-    for (at, label) in &ticks {
-        let (tw, _) = ui.c.measure_text(label, f);
-        let tx = (x + time_x(*at, now, window, w) - tw / 2).clamp(x, x + w - tw);
-        if tx > last_end + ui.t.s(6.0) {
-            ui.c.draw_text(label, tx, ui.y + ui.t.s(1.0), f, ui.t.dim.alpha(0.85));
-            last_end = tx + tw;
-        }
-    }
-    ui.y += ui.c.measure_text("0", f).1 + ui.t.s(5.0);
+    time_axis(ui, x, w, &ticks, now, window);
     // the legend with each part's average over the range, wrapped to the width
     let names = [t("power.draw_cpu"), t("power.draw_graphics"), t("power.part_uncore"), t("power.part_screens"), t("power.draw_conversion"), t("power.draw_other")];
-    let avg = |s: &[Option<f32>]| {
-        let v: Vec<f32> = s.iter().flatten().copied().collect();
-        (!v.is_empty()).then(|| v.iter().sum::<f32>() / v.len() as f32)
-    };
-    let fl = ui.font(9.5, FW_NORMAL);
-    let r = ui.t.s(3.0) as f32;
-    let (mut lx, mut row_h) = (0, 0);
-    let mut shown = 0;
-    for (k, s) in series.iter().enumerate() {
-        let Some(a) = avg(s) else { continue };
-        shown += 1;
-        let label = format!("{} {}", names[k], if a < 9.95 { format!("{a:.1} W") } else { format!("{a:.0} W") });
-        let (tw, th) = ui.c.measure_text(&label, fl);
-        let item = ui.t.s(9.0) + tw;
-        if lx > 0 && lx + item > ui.w {
-            lx = 0;
-            ui.y += row_h + ui.t.s(3.0);
-        }
-        row_h = th;
-        ui.c.fill_circle(lx as f32 + r, ui.y as f32 + th as f32 / 2.0, r, cols[k]);
-        ui.c.draw_text(&label, lx + ui.t.s(9.0), ui.y, fl, ui.t.dim);
-        lx += item + ui.t.s(12.0);
-    }
-    if shown == 0 {
-        let c = t("power.collecting");
-        let (_, th) = ui.c.draw_text(&c, 0, ui.y, fl, ui.t.dim);
-        row_h = th;
-    }
-    ui.y += row_h + ui.t.s(4.0);
+    let items: Vec<(String, Color)> = series.iter().enumerate().filter_map(|(k, s)| average(s).map(|a| (format!("{} {}", names[k], if a < 9.95 { format!("{a:.1} W") } else { format!("{a:.0} W") }), cols[k]))).collect();
+    let collecting = (t("power.collecting"), ui.t.dim.alpha(0.0));
+    let items: Vec<(&str, Color)> = if items.is_empty() { vec![(&collecting.0, collecting.1)] } else { items.iter().map(|i| (i.0.as_str(), i.1)).collect() };
+    ui.legend(&items);
     // what the numbers are
     let known_total = total.iter().any(|v| v.is_some());
     let fs = ui.font(9.0, FW_NORMAL);
-    wrap(ui, &t(if known_total { "power.draw_note" } else { "power.draw_note_chip" }), fs, ui.t.dim.alpha(0.85));
+    wrap(ui, &t(if known_total { "power.draw_note" } else { "power.draw_note_chip" }), fs, ui.t.dim);
 }
 
 #[cfg(test)]
@@ -1635,6 +1617,38 @@ mod tests {
     #[test]
     fn cjk_wrap_keeps_punctuation_and_latin_words_together() {
         assert_eq!(cjk_tokens("电量（CPU），读数。"), ["电", "量", "（CPU），", "读", "数。"]);
+    }
+
+    #[test]
+    fn battery_cards_keep_controls_and_history_ranges_in_both_layouts() {
+        assert!(time_ticks(0, 6 * 3600).is_empty());
+        let data = MetricsData {
+            battery: Some(crate::metrics::battery::Battery { level: 0.75, charging: false, on_ac: false, remaining_secs: None }),
+            screen_off: Some((300, 180)),
+            ..Default::default()
+        };
+        let mut canvas = Canvas::new();
+        let mut icons = crate::procicon::IconCache::default();
+        let (mut locks, mut frozen) = (Vec::new(), None);
+        let empty = std::collections::HashSet::new();
+        for (lang, dpi, width_dip) in [("en", 1.0, super::super::BATTERY_WIDTH_DIP), ("zh", 1.5, 360.0), ("zh", 2.0, super::super::BATTERY_WIDTH_DIP)] {
+            crate::i18n::set_language(lang);
+            let mut theme = crate::widgets::test_theme(crate::widgets::ColorMode::Accent);
+            theme.scale = dpi;
+            let width = theme.s(width_dip) - 2 * theme.s(super::super::PAD_DIP);
+            canvas.resize(width, theme.s(1800.0));
+            let mut ui = Ui::new(&mut canvas, &theme, width, &mut icons, &mut locks, &mut frozen, &empty, &empty, &[]);
+            ui.kind = crate::widgets::Kind::Battery;
+            draw(&mut ui, &data);
+            assert!(ui.hits.iter().any(|h| matches!(h.action, Action::KeepAwake(true))));
+            for ac in [true, false] {
+                assert!(ui.hits.iter().any(|h| matches!(h.action, Action::ScreenOff(v, _) if v == ac)));
+            }
+            for hours in [1, 6, 24] {
+                assert!(ui.hits.iter().any(|h| matches!(h.action, Action::BatteryRange(v) if v == hours)));
+            }
+            assert!(ui.hits.iter().any(|h| matches!(h.action, Action::Track)));
+        }
     }
 
     #[test]
@@ -1669,6 +1683,13 @@ mod tests {
     fn unknown_power_stays_a_gap() {
         let p = pts(&[(1000, 0.5), (1030, 0.6)]);
         assert_eq!(value_at(&p, 1015.0, |p| p.watts), None);
+    }
+
+    #[test]
+    fn averages_ignore_gaps_and_keep_zero_readings() {
+        assert_eq!(average(&[]), None);
+        assert_eq!(average(&[None]), None);
+        assert_eq!(average(&[Some(0.0), None, Some(-12.0)]), Some(-6.0));
     }
 
     /// `cargo test battery_previews -- --ignored`: renders the view for several power states
@@ -1752,7 +1773,8 @@ mod tests {
                         text, dim, accent: if light { Color::rgb(0x00, 0x5F, 0xB8) } else { Color::rgb(0x60, 0xCD, 0xFF) }, outline: None, light, scale: 1.5, inner_h: 20, labels: true, font_scale: 1.0, split_pe: true, chart_w: 34.0, bar_w: 3.0,
                         modes: [ColorMode::Accent; crate::widgets::MODULE_COUNT], net_rx: true, net_tx: true, net_bits: false, net_upload_first: true, temp_f: false, animate: true, battery_hours: 6, style: crate::style::Style::Windows, battery_view: Default::default(),
                     };
-                    let w = theme.s(super::super::BATTERY_WIDTH_DIP - 28.0);
+                    let pad = theme.s(super::super::PAD_DIP);
+                    let w = theme.s(super::super::BATTERY_WIDTH_DIP) - 2 * pad;
                     let mut c = Canvas::new();
                     c.resize(w, theme.s(1500.0));
                     c.clear();
@@ -1779,7 +1801,11 @@ mod tests {
                         sleeps: vec![crate::metrics::sleepdrain::SleepEvent { from: 1_700_000_000, to: 1_700_033_000, pct_from: 0.81, pct_to: 0.77, mwh_from: Some(58_300), mwh_to: Some(55_400) }],
                         ..Default::default()
                     };
-                    let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.4, max_rows: None, flipped: Box::leak(Box::new(std::collections::HashSet::new())), fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+                    let flipped = Default::default();
+                    let mut ui = Ui::new(&mut c, &theme, w, &mut icons, &mut locks, &mut frozen, &expanded, &flipped, &[]);
+                    ui.kind = crate::widgets::Kind::Battery;
+                    ui.phase = 0.4;
+                    ui.mouse = None;
                     draw(&mut ui, &m);
                     // a second redraw of the same popup: what each second costs once it is open
                     let y_was = ui.y;
@@ -1790,7 +1816,6 @@ mod tests {
                     ui.y = y_was;
                     let used = ui.y;
                     // the card as the popup composes it: padding around the content
-                    let pad = theme.s(14.0);
                     let mut card = Canvas::new();
                     card.resize(w + pad * 2, used + pad * 2);
                     card.clear();
@@ -1834,13 +1859,16 @@ mod tests {
             let mut icons = crate::procicon::IconCache::default();
             let (mut locks, mut frozen) = (Vec::new(), None);
             let expanded = std::collections::HashSet::new();
-            let flipped = std::collections::HashSet::new();
             let mut times = Vec::new();
             for i in 0..5 {
                 let t0 = std::time::Instant::now();
                 c.resize(w, h);
                 c.clear();
-                let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: Some((300 + i * 40, 200)), copied: None, anim: None, anim_bg: Vec::new(), phase: 0.0, max_rows: None, flipped: &flipped, fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+                let flipped = Default::default();
+                let mut ui = Ui::new(&mut c, &theme, w, &mut icons, &mut locks, &mut frozen, &expanded, &flipped, &[]);
+                ui.kind = crate::widgets::Kind::Battery;
+                ui.phase = 0.0;
+                ui.mouse = Some((300 + i * 40, 200));
                 chart_page(&mut ui, &m, 520.0);
                 times.push(t0.elapsed().as_secs_f64() * 1000.0);
             }

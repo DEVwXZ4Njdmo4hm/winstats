@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="winstats" version="0.1.3.0" />
+  <assemblyIdentity type="win32" name="winstats" version="@WINSTATS_VERSION@" />
   <description>System resource widgets embedded in the Windows taskbar</description>
   <!-- Common Controls 6: themed tooltips (the strip's widget names) and message boxes -->
   <dependency>

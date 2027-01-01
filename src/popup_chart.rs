@@ -110,6 +110,9 @@ impl ChartWindow {
 
     /// Redraw on the next paint.
     pub fn invalidate(&mut self) {
+        if self.hwnd.is_invalid() {
+            return;
+        }
         self.dirty = true;
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -140,10 +143,11 @@ impl ChartWindow {
             let _ = GetClientRect(self.hwnd, &mut rc);
         }
         let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
-        if w < 40 || h < 40 {
+        if w <= 0 || h <= 0 {
             return;
         }
-        let pad = t.s(20.0);
+        // Keep a positive plot area when a high-DPI window is resized to its minimum.
+        let pad = t.s(20.0).min((w.min(h) - 3).max(0) / 2);
         self.pad = pad;
         let (cw, ch) = (w - pad * 2, h - pad * 2);
         // the charts take what is left after the labels: measured with a first pass, only when
@@ -151,14 +155,14 @@ impl ChartWindow {
         if self.remeasure || self.size != (w, h) {
             let probe = 300.0f32;
             let mouse = self.mouse.take();
-            let used = self.draw(t, cw, ch.max(1) * 2, m, probe);
+            let used = self.draw(t, cw, ch, m, probe);
             self.mouse = mouse;
             let extra_dip = (ch - used) as f32 / t.s(100.0) as f32 * 100.0;
             self.chart_h = (probe + extra_dip).max(240.0);
             self.size = (w, h);
             self.remeasure = false;
         }
-        self.draw(t, cw, ch.max(1), m, self.chart_h);
+        self.draw(t, cw, ch, m, self.chart_h);
         self.dirty = false;
         // background + content
         self.canvas.resize(w, h);
@@ -171,39 +175,10 @@ impl ChartWindow {
     fn draw(&mut self, t: &Theme, w: i32, h: i32, m: &MetricsData, chart_h: f32) -> i32 {
         self.content.resize(w, h);
         self.content.clear();
-        let mut ui = Ui {
-            c: &mut self.content,
-            t,
-            w,
-            y: 0,
-            hover: None,
-            pie: None,
-            tips: Vec::new(),
-            hits: Vec::new(),
-            icons: &mut self.icons,
-            indent: 0,
-            locks: &mut self.locks,
-            frozen: &mut self.frozen,
-            expanded: &self.expanded,
-            proc_filter: (true, true),
-            mem_bar: false,
-            gpu_by_vram: false,
-            charts: Vec::new(),
-            last_chart: (0, 0, 0, 0),
-            ages: (m.sample_age(1, 0), if m.sample_ms > 0.0 { m.sample_ms / 1000.0 } else { 1.0 }),
-            mouse: self.mouse,
-            copied: None,
-            anim: None,
-            anim_bg: Vec::new(),
-            phase: 0.0,
-            max_rows: None,
-            flipped: &self.flipped,
-            fold_open: false,
-            fold: Vec::new(),
-            order: &[],
-            drag: None,
-            frows: Vec::new(),
-        };
+        let mut ui = Ui::new(&mut self.content, t, w, &mut self.icons, &mut self.locks, &mut self.frozen, &self.expanded, &self.flipped, &[]);
+        ui.kind = crate::widgets::Kind::Battery;
+        ui.time_from(m);
+        ui.mouse = self.mouse;
         battery_view::chart_page(&mut ui, m, chart_h);
         self.hits = std::mem::take(&mut ui.hits);
         ui.y
@@ -224,7 +199,7 @@ impl ChartWindow {
         let before = self.mouse;
         self.mouse = p;
         // the cursor on a chart follows the mouse; elsewhere only leaving a chart redraws
-        let on_chart = |p: Option<(i32, i32)>| p.map_or(false, |(x, y)| self.hits.iter().any(|h| matches!(h.action, Action::Track) && x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h));
+        let on_chart = |p: Option<(i32, i32)>| p.is_some_and(|(x, y)| self.hits.iter().any(|h| matches!(h.action, Action::Track) && x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h));
         on_chart(p) || on_chart(before)
     }
 
@@ -242,4 +217,20 @@ impl ChartWindow {
 /// The window's title in the current language (for a language switch while it is open).
 pub fn title() -> String {
     format!("WinStats \u{00B7} {}", t("power.history"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn battery_charts_tolerate_a_narrow_client_area() {
+        let mut chart = ChartWindow::new(HINSTANCE::default());
+        let mut t = crate::widgets::test_theme(crate::widgets::ColorMode::Accent);
+        t.scale = 2.0;
+        let data = MetricsData::default();
+        for width in [1, 2, 20, 64] {
+            assert!(chart.draw(&t, width, 400, &data, 300.0) > 0);
+        }
+    }
 }

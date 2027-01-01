@@ -5,6 +5,8 @@ mod config;
 mod diag;
 mod i18n;
 mod menu;
+#[cfg(test)]
+mod menu_native_test;
 mod metrics;
 mod about;
 mod backdrop;
@@ -320,7 +322,7 @@ unsafe fn register_class(hinstance: HINSTANCE, name: &str, proc: WNDPROC) {
 
 impl App {
     fn detach_bar(&mut self) {
-        self.popup.hide("taskbar changed");
+        self.hide_popup("taskbar changed");
         if self.drag.take().is_some() {
             unsafe { let _ = ReleaseCapture(); }
         }
@@ -495,11 +497,19 @@ impl App {
         self.charts.paint();
     }
 
+    fn hide_popup(&mut self, reason: &str) {
+        self.popup.hide(reason);
+        self.metrics.network_popup(false);
+    }
+
     fn render_popup(&mut self, first: bool) {
         let theme = self.theme();
         self.popup.rows_flipped = self.cfg.popup_rows.iter().cloned().collect();
         self.popup.row_order.clone_from(&self.cfg.popup_order);
         self.popup.render(&theme, theme.light, &self.metrics, first);
+        if !self.popup.visible {
+            self.metrics.network_popup(false);
+        }
     }
 
     fn tick(&mut self) {
@@ -517,7 +527,7 @@ impl App {
                     let _ = ShowWindow(self.bar, if fs { SW_HIDE } else { SW_SHOWNA });
                 }
                 if fs {
-                    self.popup.hide("fullscreen");
+                    self.hide_popup("fullscreen");
                     log!("full-screen application in front: strip hidden");
                 } else {
                     log!("full-screen application gone: strip back");
@@ -688,7 +698,7 @@ impl App {
 
         let offset = theme.s(self.cfg.offset as f32);
         let Some(rc) = tb.place(self.bar, total, &self.cfg.position, offset) else {
-            self.popup.hide("strip does not fit");
+            self.hide_popup("strip does not fit");
             return;
         };
         if self.ticks == 1 {
@@ -839,14 +849,18 @@ impl App {
         } else {
             RECT { left: bar_rc.left + p0, top: bar_rc.top, right: bar_rc.left + p1, bottom: bar_rc.bottom }
         };
-        if self.popup.toggle(kind, wi, anchor, tray_rc) {
+        let opened = self.popup.toggle(kind, wi, anchor, tray_rc);
+        self.metrics.network_popup(self.popup.visible && self.popup.kind == Some(Kind::Net));
+        if opened {
             self.metrics.gpu_details = kind == Kind::Gpu;
             self.metrics.npu_details = kind == Kind::Npu;
             self.metrics.control_details = kind == Kind::Battery;
             if kind == Kind::Battery {
                 self.metrics.read_controls();
             }
-            self.metrics.begin_details();
+            if kind != Kind::Net {
+                self.metrics.begin_details();
+            }
             self.render_popup(true);
         }
     }
@@ -933,13 +947,14 @@ impl App {
         d.cur_x = x;
         d.cur_y = y;
         // either direction counts: on a vertical taskbar a widget may move within its row
-        if !d.active && ((x - d.start_x).abs() >= threshold || (y - d.start_y).abs() >= threshold) {
+        if !d.active {
+            if (x - d.start_x).abs() < threshold && (y - d.start_y).abs() < threshold {
+                return;
+            }
             d.active = true;
-            self.popup.hide("drag");
+            self.hide_popup("drag");
         }
-        if d.active {
-            self.render();
-        }
+        self.render();
     }
 
     /// Button released: finish a drag (reorder) or treat it as a click.
@@ -995,7 +1010,7 @@ impl App {
     }
 
     fn reload(&mut self) {
-        self.popup.hide("reload");
+        self.hide_popup("reload");
         self.cfg = Config::load();
         i18n::set_language(&self.cfg.language);
         self.widgets = widgets::build(&self.cfg.widgets);
@@ -1042,6 +1057,11 @@ unsafe extern "system" fn shell_event_proc(
 }
 
 unsafe extern "system" fn hidden_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if matches!(msg, WM_MEASUREITEM | WM_DRAWITEM | WM_MENUCHAR | WM_ENTERIDLE)
+        && let Some(result) = unsafe { menu::message(hwnd, msg, wparam, lparam) }
+    {
+        return result;
+    }
     match msg {
         WM_TIMER => {
             if wparam.0 == TIMER_ZORDER {
@@ -1061,6 +1081,11 @@ unsafe extern "system" fn hidden_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                 return LRESULT(0);
             }
             with_app(|app| app.tick());
+            LRESULT(0)
+        }
+        WM_ENDSESSION if wparam.0 != 0 => {
+            // Windows can terminate us as soon as this handler returns.
+            with_app(|app| app.metrics.shutdown_network());
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -1237,6 +1262,10 @@ unsafe extern "system" fn shadow_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
 
 unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_CLOSE => {
+            with_app(|app| app.hide_popup("close"));
+            LRESULT(0)
+        }
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -1343,8 +1372,7 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             // a popup taller than the screen scrolls: three rows per notch
             let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
             with_app(|app| {
-                let step = app.theme().s(66.0);
-                if app.popup.visible && app.popup.scroll_by(-delta * step / 120) {
+                if app.popup.visible && app.popup.scroll_wheel(delta) {
                     app.render_popup(false);
                 }
             });
@@ -1370,13 +1398,13 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let mut cls = [0u16; 64];
                 let n = unsafe { GetClassNameW(other, &mut cls) } as usize;
                 let reason = format!("deactivated by {:?} '{}'", other, String::from_utf16_lossy(&cls[..n]));
-                with_app(|app| app.popup.hide(&reason));
+                with_app(|app| app.hide_popup(&reason));
             }
             LRESULT(0)
         }
         WM_KEYDOWN => {
             if wparam.0 == 0x1B {
-                with_app(|app| app.popup.hide("escape"));
+                with_app(|app| app.hide_popup("escape"));
             }
             LRESULT(0)
         }
@@ -1480,252 +1508,212 @@ fn module_key(k: Kind) -> &'static str {
     }
 }
 
-/// Colour submenu for one module: modes first, then the palette.
-unsafe fn color_submenu(cfg: &Config, mi: usize, kind: Kind, dpi: u32) -> Option<HMENU> {
-    unsafe {
-        let sub = CreatePopupMenu().ok()?;
-        let current = cfg.colors.get(module_key(kind)).map(String::as_str).unwrap_or("accent");
-        let base = MENU_COLOR_BASE + mi * MENU_COLOR_STRIDE;
-        color_entries(sub, base, current, cfg, dpi);
-        Some(sub)
-    }
-}
-
-/// Body of a colour submenu: the modes (the accent one showing the current accent colour),
-/// a separator, then the palette with a swatch per entry.
-unsafe fn color_entries(sub: HMENU, base: usize, current: &str, cfg: &Config, dpi: u32) {
-    unsafe {
-        for (i, (name, title)) in COLOR_MODES.iter().enumerate() {
-            let color = if *name == "accent" { palette_color(&cfg.accent, widgets::BLUE) } else { None };
-            menu_color_item(sub, base + i, &t(title), current == *name, color, dpi);
-        }
-        let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-        for (i, (name, title, c)) in widgets::PALETTE.iter().enumerate() {
-            menu_color_item(sub, base + COLOR_MODES.len() + i, &t(title), current == *name, palette_color(name, *c), dpi);
-        }
-    }
-}
 const INTERVALS: &[(u32, &str)] = &[(500, "0.5 s"), (1000, "1 s"), (2000, "2 s"), (5000, "5 s")];
 
-unsafe fn menu_item(menu: HMENU, id: usize, text: &str, checked: bool) {
-    let t = wide(text);
-    let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
-    let _ = unsafe { AppendMenuW(menu, flags, id, pcwstr(&t)) };
-}
-
-/// Checkable entry with a colour square in the check column instead of a tick.
-unsafe fn menu_color_item(menu: HMENU, id: usize, text: &str, checked: bool, color: Option<Color>, dpi: u32) {
-    unsafe {
-        menu_item(menu, id, text, checked);
-        if let Some(bmp) = color.and_then(|c| menu::swatch(c, dpi)) {
-            let pos = GetMenuItemCount(Some(menu)) - 1;
-            if pos >= 0 {
-                menu::set_item_bitmap(menu, pos as u32, bmp);
-            }
-        }
-    }
-}
-
-/// Palette entry -> the colour it stands for on this machine ("system" follows the accent).
 fn palette_color(name: &str, fallback: Color) -> Option<Color> {
     Some(widgets::named_color(name).unwrap_or(fallback))
 }
 
-unsafe fn menu_submenu(menu: HMENU, sub: HMENU, text: &str) {
-    unsafe { menu_submenu_ex(menu, sub, text, true) }
+fn color_submenu(cfg: &Config, mi: usize, kind: Kind) -> menu::Items {
+    let mut sub = menu::Items::default();
+    let current = cfg.colors.get(module_key(kind)).map(String::as_str).unwrap_or("accent");
+    let base = MENU_COLOR_BASE + mi * MENU_COLOR_STRIDE;
+    for (i, (name, title)) in COLOR_MODES.iter().enumerate() {
+        let color = if *name == "accent" { palette_color(&cfg.accent, widgets::BLUE) } else { None };
+        sub.item(base + i, &t(title), current == *name).swatch(color);
+    }
+    sub.separator();
+    for (i, (name, title, c)) in widgets::PALETTE.iter().enumerate() {
+        sub.item(base + COLOR_MODES.len() + i, &t(title), current == *name).swatch(palette_color(name, *c));
+    }
+    sub
 }
 
-/// Submenu entry; `enabled = false` greys it out (module the machine cannot provide).
-unsafe fn menu_submenu_ex(menu: HMENU, sub: HMENU, text: &str, enabled: bool) {
-    let t = wide(text);
-    let flags = if enabled { MF_POPUP } else { MF_POPUP | MF_GRAYED };
-    let _ = unsafe { AppendMenuW(menu, flags, sub.0 as usize, pcwstr(&t)) };
-}
-
-/// Settings menu: one submenu per module with a checkable entry per widget type.
-unsafe fn build_menu(st: &MenuState) -> Option<HMENU> {
-    let MenuState { cfg, hybrid, splittable, gpu_ok, npu_ok, battery_ok, dpi, vertical, light, .. } = st;
-    let (hybrid, splittable, gpu_ok, npu_ok, battery_ok, dpi, vertical, light) = (*hybrid, *splittable, *gpu_ok, *npu_ok, *battery_ok, *dpi, *vertical, *light);
-    unsafe {
-        let menu = CreatePopupMenu().ok()?;
-        for (mi, kind) in widgets::MODULES.iter().enumerate() {
-            // most machines have no NPU: no entry at all rather than a greyed one
-            if *kind == Kind::Npu && !npu_ok && !widgets::CATALOG.iter().any(|(k, n, _)| *k == Kind::Npu && cfg.widgets.iter().any(|w| w == n)) {
+/// Keep the command tree independent of the native menu's drawing and tracking lifetime.
+fn build_menu(st: &MenuState) -> menu::Menu {
+    use menu::{Icon, Items};
+    let MenuState { ref cfg, hybrid, splittable, gpu_ok, npu_ok, battery_ok, dpi, vertical, light, .. } = *st;
+    let mut menu = Items::default();
+    for (mi, kind) in widgets::MODULES.iter().enumerate() {
+        // most machines have no NPU: no entry at all rather than a greyed one
+        if *kind == Kind::Npu && !npu_ok && !widgets::CATALOG.iter().any(|(k, n, _)| *k == Kind::Npu && cfg.widgets.iter().any(|w| w == n)) {
+            continue;
+        }
+        let mut sub = Items::default();
+        for (i, (k, name, title)) in widgets::CATALOG.iter().enumerate() {
+            if k != kind {
                 continue;
             }
-            let sub = CreatePopupMenu().ok()?;
-            for (i, (k, name, title)) in widgets::CATALOG.iter().enumerate() {
-                if k != kind {
-                    continue;
-                }
-                let on = cfg.widgets.iter().any(|w| w == name);
-                menu_item(sub, MENU_WIDGET_BASE + i, &t(title), on);
-                if vertical && on && widgets::is_chart(name) {
-                    menu_item(sub, MENU_STRETCH_BASE + i, &t("menu.stretch_chart"), cfg.stretched.iter().any(|w| w == name));
-                }
+            let on = cfg.widgets.iter().any(|w| w == name);
+            sub.item(MENU_WIDGET_BASE + i, &t(title), on);
+            if vertical && on && widgets::is_chart(name) {
+                sub.item(MENU_STRETCH_BASE + i, &t("menu.stretch_chart"), cfg.stretched.iter().any(|w| w == name));
             }
-            if *kind != Kind::Battery {
-                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-                if let Some(cs) = color_submenu(cfg, mi, *kind, dpi) {
-                    menu_submenu(sub, cs, &t("menu.colour"));
-                }
-            } else {
-                let current = widgets::BatteryView::parse(&cfg.battery_view);
-                let vs = CreatePopupMenu().ok()?;
-                for (i, (v, _, title)) in widgets::BatteryView::ALL.iter().enumerate() {
-                    menu_item(vs, MENU_BATTERY_VIEW_BASE + i, &t(title), *v == current);
-                }
-                menu_submenu(sub, vs, &t("menu.battery_view"));
+        }
+        if *kind != Kind::Battery {
+            sub.separator();
+            sub.submenu(&t("menu.colour"), color_submenu(cfg, mi, *kind)).icon(Icon::Accent);
+        } else {
+            let current = widgets::BatteryView::parse(&cfg.battery_view);
+            let mut vs = Items::default();
+            for (i, (v, _, title)) in widgets::BatteryView::ALL.iter().enumerate() {
+                vs.item(MENU_BATTERY_VIEW_BASE + i, &t(title), *v == current);
             }
-            if *kind == Kind::Cpu && splittable {
-                menu_item(sub, MENU_SPLIT_PE, &t(if hybrid { "menu.show_pe_splitter" } else { "menu.show_splitter" }), cfg.split_pe_cores);
-            }
-            if *kind == Kind::Cpu && hybrid {
-                menu_item(sub, MENU_GROUP_PE, &t("menu.group_pe_cores"), cfg.group_pe_cores);
-            }
-            if *kind == Kind::Net {
-                let units = CreatePopupMenu().ok()?;
-                menu_item(units, MENU_NET_BYTES, &t("menu.bytes_per_second"), cfg.net_unit != "bits");
-                menu_item(units, MENU_NET_BITS, &t("menu.bits_per_second"), cfg.net_unit == "bits");
-                menu_submenu(sub, units, &t("menu.speed_units"));
-                menu_item(sub, MENU_NET_UPLOAD_FIRST, &t("menu.upload_first"), cfg.net_upload_first);
-            }
-            let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
-            menu_item(sub, MENU_MOVE_BASE + mi * 2, &t("menu.move_left"), false);
-            menu_item(sub, MENU_MOVE_BASE + mi * 2 + 1, &t("menu.move_right"), false);
-            let enabled = widgets::CATALOG.iter().any(|(k, n, _)| k == kind && cfg.widgets.iter().any(|w| w == n));
-            let available = match kind {
-                Kind::Gpu => gpu_ok,
-                Kind::Npu => npu_ok,
-                Kind::Battery => battery_ok,
-                _ => true,
-            };
-            let title = if !available {
-                format!("{}  {}", kind.title(), t("menu.na"))
-            } else if enabled {
-                format!("{}  \u{2022}", kind.title())
-            } else {
-                kind.title().to_string()
-            };
-            menu_submenu_ex(menu, sub, &title, available);
+            sub.submenu(&t("menu.battery_view"), vs).icon(Icon::Battery);
         }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        // appearance and behaviour in one submenu
-        let settings = CreatePopupMenu().ok()?;
-        menu_item(settings, MENU_LABELS, &t("menu.labels"), cfg.labels);
-
-        let accent = CreatePopupMenu().ok()?;
-        for (i, (name, title, c)) in widgets::PALETTE.iter().enumerate() {
-            menu_color_item(accent, MENU_ACCENT_BASE + i, &t(title), cfg.accent == *name, palette_color(name, *c), dpi);
+        if *kind == Kind::Cpu && splittable {
+            sub.item(MENU_SPLIT_PE, &t(if hybrid { "menu.show_pe_splitter" } else { "menu.show_splitter" }), cfg.split_pe_cores);
         }
-        menu_submenu(settings, accent, &t("menu.accent_colour"));
-
-        // the strip's current look (light or dark taskbar) gets its own outline colour
-        let outline = CreatePopupMenu().ok()?;
-        let current = if light { &cfg.outline_light } else { &cfg.outline_dark };
-        menu_item(outline, MENU_OUTLINE_BASE, &t("menu.outline_default"), current.is_empty());
-        for (i, (name, title, c)) in widgets::PALETTE.iter().enumerate().skip(1) {
-            menu_color_item(outline, MENU_OUTLINE_BASE + i, &t(title), current == name, Some(*c), dpi);
+        if *kind == Kind::Cpu && hybrid {
+            sub.item(MENU_GROUP_PE, &t("menu.group_pe_cores"), cfg.group_pe_cores);
         }
-        menu_submenu(settings, outline, &t("menu.outline_colour"));
-
-        let font = CreatePopupMenu().ok()?;
-        for (i, (scale, title)) in FONT_SIZES.iter().enumerate() {
-            menu_item(font, MENU_FONT_BASE + i, &t(title), (cfg.font_scale - scale).abs() < 0.01);
+        if *kind == Kind::Net {
+            let mut units = Items::default();
+            units.item(MENU_NET_BYTES, &t("menu.bytes_per_second"), cfg.net_unit != "bits");
+            units.item(MENU_NET_BITS, &t("menu.bits_per_second"), cfg.net_unit == "bits");
+            sub.submenu(&t("menu.speed_units"), units).icon(Icon::Net);
+            sub.item(MENU_NET_UPLOAD_FIRST, &t("menu.upload_first"), cfg.net_upload_first);
         }
-        menu_submenu(settings, font, &t("menu.font_size"));
-
-        let chart = CreatePopupMenu().ok()?;
-        for (i, (w, title)) in CHART_WIDTHS.iter().enumerate() {
-            menu_item(chart, MENU_CHART_BASE + i, &t(title), cfg.chart_width == *w);
-        }
-        menu_submenu(settings, chart, &t("menu.chart_width"));
-
-        let bars = CreatePopupMenu().ok()?;
-        for (i, (name, _, title)) in widgets::BAR_WIDTHS.iter().enumerate() {
-            menu_item(bars, MENU_BAR_BASE + i, &t(title), cfg.bar_width == *name);
-        }
-        menu_submenu(settings, bars, &t("menu.bar_width"));
-
-        let top = CreatePopupMenu().ok()?;
-        for (i, n) in TOP_COUNTS.iter().enumerate() {
-            menu_item(top, MENU_TOP_BASE + i, &n.to_string(), cfg.top_processes == *n);
-        }
-        menu_submenu(settings, top, &t("menu.top_processes"));
-
-        let pos = CreatePopupMenu().ok()?;
-        menu_item(pos, MENU_POS_RIGHT, &t("menu.pos_right"), cfg.position != "left");
-        menu_item(pos, MENU_POS_LEFT, &t("menu.pos_left"), cfg.position == "left");
-        menu_submenu(settings, pos, &t("menu.position"));
-        let displays = CreatePopupMenu().ok()?;
-        menu_item(displays, MENU_DISPLAY_BASE, &t("menu.primary_display"), cfg.monitor.is_empty());
-        for (i, display) in st.displays.iter().enumerate() {
-            menu_item(displays, MENU_DISPLAY_BASE + 1 + i, &display.label.replace('&', "&&"), cfg.monitor == display.id);
-        }
-        menu_submenu(menu, displays, &t("menu.display"));
-
-        let interval = CreatePopupMenu().ok()?;
-        for (i, (ms, title)) in INTERVALS.iter().enumerate() {
-            menu_item(interval, MENU_INTERVAL_BASE + i, title, cfg.update_ms == *ms);
-        }
-        menu_submenu(settings, interval, &t("menu.update_interval"));
-
-        let proc_interval = CreatePopupMenu().ok()?;
-        for (i, (ms, title)) in INTERVALS.iter().enumerate() {
-            menu_item(proc_interval, MENU_PROC_INTERVAL_BASE + i, title, cfg.proc_update_ms == *ms);
-        }
-        menu_submenu(settings, proc_interval, &t("menu.proc_interval"));
-
-        let theme = CreatePopupMenu().ok()?;
-        menu_item(theme, MENU_THEME_AUTO, &t("menu.theme_auto"), cfg.theme == "auto");
-        menu_item(theme, MENU_THEME_DARK, &t("menu.theme_dark"), cfg.theme == "dark");
-        menu_item(theme, MENU_THEME_LIGHT, &t("menu.theme_light"), cfg.theme == "light");
-        menu_submenu(settings, theme, &t("menu.theme"));
-
-        let styles = CreatePopupMenu().ok()?;
-        for (i, (value, key)) in style::STYLES.iter().enumerate() {
-            menu_item(styles, MENU_STYLE_BASE + i, &t(key), style::Style::from_config(&cfg.style) == style::Style::from_config(value));
-        }
-        menu_submenu(settings, styles, &t("menu.style"));
-
-        let opacity = CreatePopupMenu().ok()?;
-        for (i, (value, key)) in POPUP_OPACITY.iter().enumerate() {
-            menu_item(opacity, MENU_OPACITY_BASE + i, &t(key), cfg.popup_opacity == *value);
-        }
-        menu_submenu(settings, opacity, &t("menu.popup_opacity"));
-        let temps = CreatePopupMenu().ok()?;
-        menu_item(temps, MENU_TEMP_CELSIUS, &t("menu.celsius"), cfg.temp_unit != "fahrenheit");
-        menu_item(temps, MENU_TEMP_FAHRENHEIT, &t("menu.fahrenheit"), cfg.temp_unit == "fahrenheit");
-        menu_submenu(settings, temps, &t("menu.temp_units"));
-        let anim = CreatePopupMenu().ok()?;
-        let mode = cfg.animation_mode.as_str();
-        let windows_on = util::animations_enabled();
-        let auto_label = format!("{}  ({})", t("menu.anim_auto"), t(if windows_on { "menu.anim_windows_on" } else { "menu.anim_windows_off" }));
-        menu_item(anim, MENU_ANIM_AUTO, &auto_label, mode != "on" && mode != "off");
-        menu_item(anim, MENU_ANIM_ON, &t("menu.anim_on"), mode == "on");
-        menu_item(anim, MENU_ANIM_OFF, &t("menu.anim_off"), mode == "off");
-        menu_submenu(settings, anim, &t("menu.animations"));
-
-        let lang = CreatePopupMenu().ok()?;
-        let selected = i18n::language_index(&cfg.language);
-        for (i, (_, name, _)) in i18n::LOCALES.iter().enumerate() {
-            menu_item(lang, MENU_LANG_BASE + i, name, i == selected);
-        }
-        menu_submenu(settings, lang, &t("menu.language"));
-        menu_submenu(menu, settings, &t("menu.settings"));
-
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        menu_item(menu, MENU_AUTOSTART, &t("menu.start_with_windows"), util::autostart_enabled());
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        menu_item(menu, MENU_TASKMGR, &t("menu.task_manager"), false);
-        menu_item(menu, MENU_CONFIG, &t("menu.open_config"), false);
-        menu_item(menu, MENU_RELOAD, &t("menu.reload_config"), false);
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        menu_item(menu, MENU_ABOUT, &t("menu.about"), false);
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        menu_item(menu, MENU_EXIT, &t("menu.exit"), false);
-        Some(menu)
+        sub.separator();
+        sub.item(MENU_MOVE_BASE + mi * 2, &t("menu.move_left"), false);
+        sub.item(MENU_MOVE_BASE + mi * 2 + 1, &t("menu.move_right"), false);
+        let enabled = widgets::CATALOG.iter().any(|(k, n, _)| k == kind && cfg.widgets.iter().any(|w| w == n));
+        let available = match kind {
+            Kind::Gpu => gpu_ok,
+            Kind::Npu => npu_ok,
+            Kind::Battery => battery_ok,
+            _ => true,
+        };
+        let title = if !available {
+            format!("{}  {}", kind.title(), t("menu.na"))
+        } else if enabled {
+            format!("{}  \u{2022}", kind.title())
+        } else {
+            kind.title().to_string()
+        };
+        menu.submenu(&title, sub).icon(Icon::of(*kind)).enabled(available);
     }
+    menu.separator();
+    // appearance and behaviour in one submenu
+    let mut settings = Items::default();
+    settings.item(MENU_LABELS, &t("menu.labels"), cfg.labels).icon(Icon::Labels);
+
+    let mut accent = Items::default();
+    for (i, (name, title, c)) in widgets::PALETTE.iter().enumerate() {
+        accent.item(MENU_ACCENT_BASE + i, &t(title), cfg.accent == *name).swatch(palette_color(name, *c));
+    }
+    settings.submenu(&t("menu.accent_colour"), accent).icon(Icon::Accent);
+
+    // the strip's current look (light or dark taskbar) gets its own outline colour
+    let mut outline = Items::default();
+    let current = if light { &cfg.outline_light } else { &cfg.outline_dark };
+    outline.item(MENU_OUTLINE_BASE, &t("menu.outline_default"), current.is_empty());
+    for (i, (name, title, c)) in widgets::PALETTE.iter().enumerate().skip(1) {
+        outline.item(MENU_OUTLINE_BASE + i, &t(title), current == name).swatch(Some(*c));
+    }
+    settings.submenu(&t("menu.outline_colour"), outline).icon(Icon::Outline);
+
+    let mut font = Items::default();
+    for (i, (scale, title)) in FONT_SIZES.iter().enumerate() {
+        font.item(MENU_FONT_BASE + i, &t(title), (cfg.font_scale - scale).abs() < 0.01);
+    }
+    settings.submenu(&t("menu.font_size"), font).icon(Icon::Font);
+
+    let mut chart = Items::default();
+    for (i, (w, title)) in CHART_WIDTHS.iter().enumerate() {
+        chart.item(MENU_CHART_BASE + i, &t(title), cfg.chart_width == *w);
+    }
+    settings.submenu(&t("menu.chart_width"), chart).icon(Icon::ChartWidth);
+
+    let mut bars = Items::default();
+    for (i, (name, _, title)) in widgets::BAR_WIDTHS.iter().enumerate() {
+        bars.item(MENU_BAR_BASE + i, &t(title), cfg.bar_width == *name);
+    }
+    settings.submenu(&t("menu.bar_width"), bars).icon(Icon::BarWidth);
+
+    let mut top = Items::default();
+    for (i, n) in TOP_COUNTS.iter().enumerate() {
+        top.item(MENU_TOP_BASE + i, &n.to_string(), cfg.top_processes == *n);
+    }
+    settings.submenu(&t("menu.top_processes"), top).icon(Icon::Processes);
+
+    let mut pos = Items::default();
+    pos.item(MENU_POS_RIGHT, &t("menu.pos_right"), cfg.position != "left");
+    pos.item(MENU_POS_LEFT, &t("menu.pos_left"), cfg.position == "left");
+    settings.submenu(&t("menu.position"), pos).icon(Icon::Position);
+    let mut displays = Items::default();
+    displays.item(MENU_DISPLAY_BASE, &t("menu.primary_display"), cfg.monitor.is_empty());
+    for (i, display) in st.displays.iter().enumerate() {
+        displays.item(MENU_DISPLAY_BASE + 1 + i, &display.label, cfg.monitor == display.id);
+    }
+    menu.submenu(&t("menu.display"), displays).icon(Icon::Strip);
+
+    let mut interval = Items::default();
+    for (i, (ms, title)) in INTERVALS.iter().enumerate() {
+        interval.item(MENU_INTERVAL_BASE + i, title, cfg.update_ms == *ms);
+    }
+    settings.submenu(&t("menu.update_interval"), interval).icon(Icon::Interval);
+
+    let mut proc_interval = Items::default();
+    for (i, (ms, title)) in INTERVALS.iter().enumerate() {
+        proc_interval.item(MENU_PROC_INTERVAL_BASE + i, title, cfg.proc_update_ms == *ms);
+    }
+    settings.submenu(&t("menu.proc_interval"), proc_interval).icon(Icon::ProcInterval);
+
+    let mut theme = Items::default();
+    theme.item(MENU_THEME_AUTO, &t("menu.theme_auto"), cfg.theme == "auto");
+    theme.item(MENU_THEME_DARK, &t("menu.theme_dark"), cfg.theme == "dark");
+    theme.item(MENU_THEME_LIGHT, &t("menu.theme_light"), cfg.theme == "light");
+    settings.submenu(&t("menu.theme"), theme).icon(Icon::Theme);
+
+    let mut styles = Items::default();
+    for (i, (value, key)) in style::STYLES.iter().enumerate() {
+        styles.item(MENU_STYLE_BASE + i, &t(key), style::Style::from_config(&cfg.style) == style::Style::from_config(value));
+    }
+    settings.submenu(&t("menu.style"), styles).icon(Icon::Style);
+
+    let mut opacity = Items::default();
+    for (i, (value, key)) in POPUP_OPACITY.iter().enumerate() {
+        opacity.item(MENU_OPACITY_BASE + i, &t(key), cfg.popup_opacity == *value);
+    }
+    settings.submenu(&t("menu.popup_opacity"), opacity).icon(Icon::Opacity);
+    let mut temps = Items::default();
+    temps.item(MENU_TEMP_CELSIUS, &t("menu.celsius"), cfg.temp_unit != "fahrenheit");
+    temps.item(MENU_TEMP_FAHRENHEIT, &t("menu.fahrenheit"), cfg.temp_unit == "fahrenheit");
+    settings.submenu(&t("menu.temp_units"), temps).icon(Icon::Temperature);
+    let mut anim = Items::default();
+    let mode = cfg.animation_mode.as_str();
+    let windows_on = util::animations_enabled();
+    let auto_label = format!("{}  ({})", t("menu.anim_auto"), t(if windows_on { "menu.anim_windows_on" } else { "menu.anim_windows_off" }));
+    anim.item(MENU_ANIM_AUTO, &auto_label, mode != "on" && mode != "off");
+    anim.item(MENU_ANIM_ON, &t("menu.anim_on"), mode == "on");
+    anim.item(MENU_ANIM_OFF, &t("menu.anim_off"), mode == "off");
+    settings.submenu(&t("menu.animations"), anim).icon(Icon::Animation);
+
+    let mut lang = Items::default();
+    let selected = i18n::language_index(&cfg.language);
+    for (i, (_, name, _)) in i18n::LOCALES.iter().enumerate() {
+        lang.item(MENU_LANG_BASE + i, name, i == selected);
+    }
+    settings.submenu(&t("menu.language"), lang).icon(Icon::Language);
+    menu.submenu(&t("menu.settings"), settings).icon(Icon::Gear);
+
+    menu.separator();
+    menu.item(MENU_AUTOSTART, &t("menu.start_with_windows"), util::autostart_enabled()).icon(Icon::Power);
+    menu.separator();
+    menu.item(MENU_TASKMGR, &t("menu.task_manager"), false).icon(Icon::Pulse);
+    menu.item(MENU_CONFIG, &t("menu.open_config"), false).icon(Icon::File);
+    menu.item(MENU_RELOAD, &t("menu.reload_config"), false).icon(Icon::Reload);
+    menu.separator();
+    menu.item(MENU_ABOUT, &t("menu.about"), false).icon(Icon::Info);
+    menu.separator();
+    menu.item(MENU_EXIT, &t("menu.exit"), false).icon(Icon::Close);
+    let accent = if style::Style::from_config(&cfg.style).system_accent() {
+        util::system_accent_for(light).unwrap_or(widgets::BLUE)
+    } else {
+        cfg.accent_color()
+    };
+    menu::Menu::new(menu, dpi, light, widgets::readable(accent, light))
 }
 
 /// Add `item` to the list when absent, remove it when present.
@@ -1791,9 +1779,17 @@ fn menu_sticky(id: u32) -> bool {
     }
 }
 
-fn menu_rebuild() -> Option<HMENU> {
-    let st = menu_state(false)?;
-    unsafe { build_menu(&st) }
+fn menu_rebuild() -> Option<menu::Menu> {
+    menu_state(false).map(|st| build_menu(&st))
+}
+
+#[cfg(test)]
+fn test_menu_state() -> MenuState {
+    MenuState {
+        hidden: HWND::default(), cfg: Config::default(), hybrid: true, splittable: true,
+        gpu_ok: true, npu_ok: true, battery_ok: true, displays: Vec::new(), dpi: 96,
+        vertical: true, light: false, anchor: POINT::default(), align: TPM_LEFTALIGN,
+    }
 }
 
 #[cfg(test)]
@@ -1820,15 +1816,12 @@ fn local_context_menu() {
         }
     }
 
-    let mut st = MenuState {
-        hidden: HWND::default(), cfg: Config::default(), hybrid: true, splittable: true,
-        gpu_ok: true, npu_ok: true, battery_ok: true, displays: Vec::new(), dpi: 96,
-        vertical: true, light: false, anchor: POINT::default(), align: TPM_LEFTALIGN,
-    };
+    let mut st = test_menu_state();
     for (lang, selected) in [("zh", 1), ("en", 0)] {
         st.cfg.language = lang.into();
         i18n::set_language(lang);
-        let menu = unsafe { build_menu(&st).unwrap() };
+        let native = menu::Native::new(build_menu(&st), false).unwrap();
+        let menu = native.root();
         let mut titles = Vec::new();
         collect(menu, &mut titles);
         let order = unsafe { GetMenuState(menu, MENU_NET_UPLOAD_FIRST as u32, MF_BYCOMMAND) };
@@ -1849,8 +1842,6 @@ fn local_context_menu() {
             let state = unsafe { GetMenuState(language, i as u32, MF_BYPOSITION) };
             assert_eq!(state & MF_CHECKED.0 != 0, i == selected);
         }
-        unsafe { let _ = DestroyMenu(menu); }
-        menu::free_bitmaps();
         assert_ne!(order, u32::MAX);
         assert_eq!(order & MF_CHECKED.0 != 0, st.cfg.net_upload_first);
         assert_eq!(taskmgr & (MF_DISABLED.0 | MF_GRAYED.0), 0);
@@ -1878,7 +1869,7 @@ fn menu_command(cmd: u32) {
         }
         MENU_ABOUT => {
             with_app(|app| {
-                app.popup.hide("about");
+                app.hide_popup("about");
                 let theme = app.theme();
                 app.about.show(&theme, theme.light);
             });
@@ -1900,16 +1891,11 @@ fn menu_command(cmd: u32) {
 
 fn show_menu() {
     let Some(st) = menu_state(true) else { return };
+    let menu = build_menu(&st);
     let cmd = unsafe {
-        let Some(menu) = build_menu(&st) else {
-            menu::free_bitmaps();
-            return;
-        };
         let _ = SetForegroundWindow(st.hidden);
         let r = menu::track(st.hidden, menu, st.anchor, st.align, menu_sticky, menu_command, menu_rebuild);
         let _ = PostMessageW(Some(st.hidden), WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-        menu::free_bitmaps();
         r
     };
     menu_command(cmd);
@@ -1920,7 +1906,7 @@ impl App {
     fn popup_action(&mut self, action: popup::Action) {
         match &action {
             popup::Action::OpenUri(uri) => {
-                self.popup.hide("open settings");
+                self.hide_popup("open settings");
                 util::open_uri(uri);
                 return;
             }
@@ -1939,7 +1925,7 @@ impl App {
             }
             popup::Action::Track => {
                 // a click on a history chart: the charts in their own window, the popup steps back
-                self.popup.hide("charts");
+                self.hide_popup("charts");
                 self.show_charts();
                 return;
             }
@@ -2035,11 +2021,11 @@ impl App {
                 self.render_popup(false);
                 return;
             }
-            popup::Action::KillProc(pid) => {
-                if !metrics::processes::kill(*pid) {
+            popup::Action::KillProc(pid, create_time) => {
+                if !metrics::processes::kill(*pid, *create_time) {
                     util::log(&format!("kill {pid}: refused"));
                 }
-                self.popup.unlock(*pid);
+                self.popup.unlock(*pid, *create_time);
                 self.render_popup(false);
                 return;
             }

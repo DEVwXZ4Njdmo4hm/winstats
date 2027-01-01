@@ -15,6 +15,7 @@ pub mod gpustats;
 pub mod intel;
 pub mod mem;
 pub mod net;
+pub mod net_process;
 pub mod npu;
 pub mod nvidia;
 pub mod pdh;
@@ -98,8 +99,6 @@ pub struct MetricsData {
     /// point of a history chart was
     pub last_sample: Option<std::time::Instant>,
     pub sample_ms: f32,
-    /// a held popup chart's view only: how many samples it lags behind the live histories
-    pub charts_behind: usize,
     pub mem_history: VecDeque<f32>,
     pub net_rx: f64,
     pub net_tx: f64,
@@ -146,6 +145,8 @@ pub struct MetricsData {
     /// physical disks with model/bus/size; rates filled while the popup is open
     pub disks: Vec<disks::PhysicalDisk>,
     pub mem_modules: Vec<smbios::MemModule>,
+    /// System RAM error correction reported by firmware, if conclusive.
+    pub mem_ecc: Option<bool>,
     pub mem_summary: Option<String>,
     /// memory channels in use, from the module locators in SMBIOS
     pub mem_channels: Option<usize>,
@@ -161,6 +162,8 @@ pub struct MetricsData {
     pub top_cpu: Vec<processes::ProcInfo>,
     pub top_mem: Vec<processes::ProcInfo>,
     pub top_io: Vec<processes::ProcInfo>,
+    pub top_net: Vec<processes::ProcInfo>,
+    pub net_process_status: net_process::Status,
     /// GPU load and memory per app (popup only; Windows 10 1709+ GPU counters)
     pub top_gpu: Vec<processes::ProcInfo>,
     pub top_n: usize,
@@ -253,12 +256,20 @@ impl MetricsData {
     }
 }
 
+/// GPU counters and process identities from the same refresh.
+struct GpuProcesses {
+    load: std::collections::HashMap<(u32, u64), f32>,
+    mem: std::collections::HashMap<(u32, u64), (u64, u64)>,
+    names: std::sync::Arc<processes::ProcessNames>,
+}
+
 /// The local machine: Windows collectors plus the `MetricsData` they fill. Derefs to the data
 /// so drawing code takes `&MetricsData` and callers pass `&Metrics` unchanged.
 pub struct Metrics {
     pub data: MetricsData,
     cpu: cpu::Cpu,
     net: net::Net,
+    net_monitor: net_process::Monitor,
     pdh: Option<pdh::Pdh>,
     gpu_dev: gpu::Gpu,
     /// the adapters switched off (config `gpu_disabled`), for when the list changes
@@ -300,7 +311,7 @@ pub struct Metrics {
     gpu_by_vram: bool,
     /// the last per-process GPU load and memory by adapter: another adapter chosen in the popup
     /// gets its list at once
-    gpu_procs: Option<(std::collections::HashMap<(u32, u64), f32>, std::collections::HashMap<(u32, u64), (u64, u64)>)>,
+    gpu_procs: Option<GpuProcesses>,
     /// which processes run a compute runtime that bypasses the GPU Engine counters
     hip: processes::HipCache,
 }
@@ -338,7 +349,7 @@ impl Metrics {
         }
         let battery_available = battery::read().is_some();
         let cpu_order: Vec<usize> = (0..cores).collect();
-        let mem_modules = smbios::memory_modules();
+        let (mem_modules, mem_ecc) = smbios::memory_info();
         let mem_summary = smbios::summary(&mem_modules);
         let mem_channels = smbios::channels(&mem_modules);
         let data = MetricsData {
@@ -354,6 +365,7 @@ impl Metrics {
             gpu_primary: gpu_dev.primary().cloned(),
             disks: disks::with_disabled(disks::enumerate(), disks_disabled),
             mem_modules,
+            mem_ecc,
             mem_summary,
             mem_channels,
             vram_total: gpu_dev.vram_total,
@@ -369,6 +381,7 @@ impl Metrics {
             data,
             cpu,
             net: net::Net::new(net_disabled),
+            net_monitor: Default::default(),
             pdh,
             gpu_dev,
             gpu_disabled: Vec::new(),
@@ -479,6 +492,9 @@ impl Metrics {
     pub fn set_top_n(&mut self, n: usize) {
         self.procs.top_n = n.max(1);
         self.data.top_n = self.procs.top_n;
+        if self.net_monitor.active() {
+            self.net_monitor.filter(&self.procs, &mut self.data);
+        }
     }
 
     /// Read the controls now, on this thread (on opening, and right after a setting changed).
@@ -491,6 +507,25 @@ impl Metrics {
     fn apply_controls(&mut self, s: controls::Snapshot) {
         self.gpu_dev.set_power_states(&s.gpu_states);
         self.data.screen_off = s.screen_off;
+    }
+
+    /// Network accounting is needed only for a visible network popup. Opening
+    /// it must not start unrelated disk, battery or GPU detail queries.
+    pub fn network_popup(&mut self, visible: bool) {
+        if visible == self.net_monitor.active() {
+            return;
+        }
+        self.net_monitor.set_active(visible);
+        self.data.top_net.clear();
+        self.data.net_process_status = net_process::Status::Collecting;
+        if visible {
+            self.gpu_dev.stop_perf();
+            self.read_interfaces();
+        }
+    }
+
+    pub fn shutdown_network(&mut self) {
+        self.net_monitor.shutdown();
     }
 
     /// Called when the popup opens so the first per-process sample is not garbage.
@@ -511,10 +546,10 @@ impl Metrics {
 
     /// The GPU process list of the adapter the popup shows, from the last per-process readings.
     fn rebuild_gpu_procs(&mut self) {
-        let Some((load, mem)) = &self.gpu_procs else { return };
+        let Some(GpuProcesses { load, mem, names }) = &self.gpu_procs else { return };
         let filter = (self.procs.show_system, self.procs.show_user);
         let luid = self.gpu_dev.primary().map(|a| a.luid);
-        self.data.top_gpu = processes::top_gpu(load, mem, &self.procs.names, filter, self.data.top_n, self.gpu_by_vram, luid);
+        self.data.top_gpu = processes::top_gpu(load, mem, names, filter, self.data.top_n, self.gpu_by_vram, luid);
     }
 
     /// Order of the GPU process list: by video memory or by load. The current list is re-sorted
@@ -526,6 +561,10 @@ impl Metrics {
 
     /// Rebuild the process lists now (after a filter change), without a new chart sample.
     pub fn refresh_processes(&mut self) {
+        if self.net_monitor.active() {
+            self.net_monitor.filter(&self.procs, &mut self.data);
+            return;
+        }
         self.procs.update();
         self.proc_at = Some(std::time::Instant::now());
         let d = &mut self.data;
@@ -542,11 +581,15 @@ impl Metrics {
     /// rather than on the next tick.
     pub fn refresh_net(&mut self) {
         self.net.update();
+        self.read_interfaces();
+    }
+
+    fn read_interfaces(&mut self) {
         self.net.update_details();
         let d = &mut self.data;
-        d.net_iface = self.net.iface_name.clone();
-        d.net_ip = self.net.iface_ip.clone();
-        d.net_ifaces = self.net.ifaces.clone();
+        d.net_iface.clone_from(&self.net.iface_name);
+        d.net_ip.clone_from(&self.net.iface_ip);
+        d.net_ifaces.clone_from(&self.net.ifaces);
     }
 
     fn update_details(&mut self, gpu_samples: Option<&[(String, f64)]>) {
@@ -594,7 +637,11 @@ impl Metrics {
                     // the list of the adapter the popup shows; kept for another one chosen there
                     let luid = self.gpu_dev.primary().map(|a| a.luid);
                     d.top_gpu = processes::top_gpu(&load, &sample.gpu_proc_mem, &self.procs.names, filter, d.top_n, self.gpu_by_vram, luid);
-                    self.gpu_procs = Some((load, sample.gpu_proc_mem.clone()));
+                    self.gpu_procs = Some(GpuProcesses {
+                        load,
+                        mem: sample.gpu_proc_mem.clone(),
+                        names: std::sync::Arc::clone(&self.procs.names),
+                    });
                 }
             }
             self.gpu_dev.set_adapter_mem(&sample.gpu_adapter_mem);
@@ -606,10 +653,6 @@ impl Metrics {
                 d.top_npu = processes::top_gpu_in(&p.gpu_by_pid(gpu_samples), &sample.gpu_proc_mem, &self.procs.names, filter, d.top_n, false, |l| npus.iter().any(|a| a.luid == l));
             }
         }
-        self.net.update_details();
-        d.net_iface = self.net.iface_name.clone();
-        d.net_ip = self.net.iface_ip.clone();
-        d.net_ifaces = self.net.ifaces.clone();
         if self.gpu_details {
             // DXGI usage wakes a sleeping Optimus GPU and takes hundreds of ms: only for the GPU
             // popup, and only where the adapter memory counters are missing
@@ -637,6 +680,7 @@ impl Metrics {
     }
 
     pub fn update(&mut self, details: bool) {
+        self.net_monitor.reap();
         if let Some(moved) = self.gpu_dev.rescan(&self.gpu_disabled) {
             self.gpus_changed(moved);
         }
@@ -666,7 +710,9 @@ impl Metrics {
         d.net_tx = self.net.tx_bps;
         d.net_total_rx = self.net.total_rx;
         d.net_total_tx = self.net.total_tx;
-        d.net_ifaces = self.net.ifaces.clone();
+        if !self.net_monitor.active() {
+            d.net_ifaces.clone_from(&self.net.ifaces);
+        }
         push(&mut d.net_history, (d.net_rx as f32, d.net_tx as f32));
 
         if let Some(st) = self.gpu_stats.as_ref() {
@@ -803,6 +849,9 @@ impl Metrics {
                 }
             }
             self.update_details(gpu_samples.as_deref());
+        } else if self.net_monitor.active() {
+            self.read_interfaces();
+            self.net_monitor.update(self.proc_interval_ms, &mut self.procs, &mut self.data);
         }
     }
 }
@@ -824,7 +873,7 @@ impl MetricsData {
     pub fn sample_age(&self, n: usize, i: usize) -> f32 {
         let since = self.last_sample.map_or(0.0, |t| t.elapsed().as_secs_f32());
         let step = if self.sample_ms > 0.0 { self.sample_ms / 1000.0 } else { 1.0 };
-        since + (n.saturating_sub(1 + i) + self.charts_behind) as f32 * step
+        since + n.saturating_sub(1 + i) as f32 * step
     }
 }
 

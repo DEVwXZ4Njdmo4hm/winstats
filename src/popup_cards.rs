@@ -1,54 +1,240 @@
 //! Shared popup components in the battery popup's card language.
 
 use super::{Action, Hit, Ui};
-use crate::canvas::{Color, FW_NORMAL, FW_SEMIBOLD};
+use crate::canvas::{Canvas, Color, FW_NORMAL, FW_SEMIBOLD};
+use crate::widgets::Theme;
 
-/// A row of equal buttons, the chosen one filled with the accent: (label, chosen, action,
-/// tooltip). A button without an action shows a state that cannot be chosen here (dimmed).
-pub fn segmented(ui: &mut Ui, items: &[(String, bool, Option<Action>, String)]) {
-    let n = items.len().max(1) as i32;
-    let gap = ui.t.s(4.0);
-    let w = (ui.w - gap * (n - 1)) / n;
+/// A strip of buttons, the chosen one raised: (label, chosen, action, tooltip). A button without
+/// an action shows a state that cannot be chosen here.
+pub(super) fn segmented(ui: &mut Ui, items: &[(String, bool, Option<Action>, String)]) {
+    let normal = ui.font(10.0, FW_NORMAL);
+    let selected = ui.font(10.0, FW_SEMIBOLD);
+    let edge = ui.t.s(2.0);
     let h = ui.t.s(26.0);
-    let r = ui.t.s(6.0) as f32;
-    let f = ui.font(10.0, FW_NORMAL);
-    let fb = ui.font(10.0, FW_SEMIBOLD);
-    let (fill, stroke) = ui.t.style.card(ui.t.light);
-    let stroke = stroke.unwrap_or(ui.t.dim.alpha(0.22));
-    let top = ui.y;
-    for (i, (label, on, action, tip)) in items.iter().enumerate() {
-        let x = i as i32 * (w + gap);
-        let fixed = action.is_none();
-        if *on && fixed {
-            // in force, but set elsewhere: outlined in the accent
-            ui.c.fill_round_rect(x, top, w, h, r, ui.t.accent.alpha(0.18));
-            ui.c.stroke_round_rect_r(x, top, w, h, r, ui.t.accent);
-        } else if *on {
-            ui.c.fill_round_rect(x, top, w, h, r, ui.t.accent);
-        } else {
-            ui.c.fill_round_rect(x, top, w, h, r, fill);
-            ui.c.stroke_round_rect_r(x, top, w, h, r, stroke);
+    let texts: Vec<i32> = items.iter().map(|i| ui.c.measure_text(&i.0, if i.1 { selected } else { normal }).0).collect();
+    let n = items.len().max(1) as i32;
+    // roomy, but never wider than the column
+    let free = ui.w - edge * (n + 1) - texts.iter().sum::<i32>();
+    let pad = (free / (2 * n)).clamp(ui.t.s(3.0), ui.t.s(12.0));
+    let total = texts.iter().sum::<i32>() + pad * 2 * n + edge * (n + 1);
+    let (top, r) = (ui.y, ui.t.s(3.0) as f32);
+    ui.c.fill_round_rect(ui.x0, top, total, h, ui.t.s(4.0) as f32, ui.t.text.alpha(0.07));
+    let mut x = ui.x0 + edge;
+    for ((label, on, action, tip), tw) in items.iter().zip(texts) {
+        let w = tw + pad * 2;
+        if *on {
+            ui.c.fill_round_rect(x, top + edge, w, h - edge * 2, r, if ui.t.light { Color::rgb(255, 255, 255) } else { Color::rgba(255, 255, 255, 38) });
+            ui.c.stroke_round_rect_r(x, top + edge, w, h - edge * 2, r, ui.t.text.alpha(0.13));
+        } else if action.is_some() && ui.over(x, top, w, h) {
+            ui.c.fill_round_rect(x, top + edge, w, h - edge * 2, r, ui.t.text.alpha(0.05));
         }
-        let font = if *on { fb } else { f };
-        let (tw, th) = ui.c.measure_text(label, font);
-        let tw = tw.min(w - ui.t.s(6.0));
-        // text on the accent: black or white, whichever reads
-        let a = ui.t.accent;
-        let lum = (0.2126 * a.r as f32 + 0.7152 * a.g as f32 + 0.0722 * a.b as f32) / 255.0;
-        let col = if *on && !fixed { if lum > 0.55 { Color::rgb(0, 0, 0) } else { Color::rgb(255, 255, 255) } } else if fixed { ui.t.dim } else { ui.t.text };
-        ui.clipped(label, x + (w - tw) / 2, top + (h - th) / 2, w - ui.t.s(6.0), font, col);
+        let f = if *on { selected } else { normal };
+        let th = ui.c.measure_text(label, f).1;
+        ui.c.draw_text(label, x + pad, top + (h - th) / 2, f, if *on { ui.t.text } else { ui.t.dim });
         if let Some(a) = action {
             ui.hits.push(Hit { x, y: top, w, h, action: a.clone() });
         }
         if !tip.is_empty() {
-            ui.tips.push(super::Tip { ax: None, x, y: top, w, h, font: ui.font(9.5, FW_NORMAL), text: tip.clone() });
+            ui.tips.push(super::Tip { ax: None, x, y: top, w, h, font: ui.font(super::CAPTION_DIP, FW_NORMAL), text: tip.clone() });
         }
+        x += w + edge;
     }
     ui.y = top + h + ui.t.s(6.0);
 }
 
+/// Black or white, whichever reads on `c`.
+pub fn on_color(c: Color) -> Color {
+    let lum = (0.2126 * c.r as f32 + 0.7152 * c.g as f32 + 0.0722 * c.b as f32) / 255.0;
+    if lum > 0.55 { Color::rgb(0, 0, 0) } else { Color::rgb(255, 255, 255) }
+}
+
+/// A Windows 11 toggle switch, 40 x 20.
+pub fn switch(c: &mut Canvas, t: &Theme, x: i32, y: i32, on: bool, hover: bool) {
+    let (w, h) = (t.s(40.0), t.s(20.0));
+    let r = h as f32 / 2.0;
+    let knob = t.s(if hover { 7.0 } else { 6.0 }) as f32;
+    let cy = y as f32 + r;
+    if on {
+        c.fill_round_rect(x, y, w, h, r, if hover { t.accent.alpha(0.9) } else { t.accent });
+        c.fill_circle((x + w) as f32 - r, cy, knob, on_color(t.accent));
+    } else {
+        c.fill_round_rect(x, y, w, h, r, t.text.alpha(if hover { 0.06 } else { 0.02 }));
+        c.stroke_round_rect_r(x, y, w, h, r, t.text.alpha(0.55));
+        c.fill_circle(x as f32 + r, cy, knob, t.text.alpha(0.6));
+    }
+}
+
 #[cfg(test)]
 mod style_tests {
+    use super::super::{PAD_DIP, WIDTH_DIP};
+    use crate::metrics::net::NetIface;
+
+    fn disconnected_adapter() -> NetIface {
+        NetIface {
+            luid: 2, guid: Default::default(), alias: "Ethernet 2".into(),
+            description: String::new(), kind: "Ethernet", up: false, enabled: true,
+            rx_bps: 0.0, tx_bps: 0.0, ip: "169.254.12.34/16".into(),
+            ssid: String::new(), wifi: String::new(), mac: "02:00:00:00:00:08".into(),
+            speed: 0,
+        }
+    }
+
+    #[test]
+    fn interface_addresses_follow_link_state_not_graph_selection() {
+        use super::super::{Action, Canvas, MetricsData, Ui, interfaces};
+        let mut data = MetricsData { net_ifaces: vec![disconnected_adapter()], ..Default::default() };
+        let mut canvas = Canvas::new();
+        canvas.resize(272, 320);
+        let theme = crate::widgets::test_theme(crate::widgets::ColorMode::Accent);
+        let (mut icons, mut locks, mut frozen) = (Default::default(), Vec::new(), None);
+        let none = std::collections::HashSet::new();
+        let mut offline_height = None;
+        for (up, enabled) in [(false, true), (true, false), (true, true), (false, false)] {
+            data.net_ifaces[0].up = up;
+            data.net_ifaces[0].enabled = enabled;
+            canvas.clear();
+            let mut ui = Ui::new(&mut canvas, &theme, 272, &mut icons, &mut locks, &mut frozen, &none, &none, &[]);
+            interfaces(&mut ui, &data);
+            assert!(matches!(&ui.hits.last().unwrap().action, Action::ToggleNet(alias) if alias == "Ethernet 2"));
+            let copies: Vec<_> = ui.hits.iter().filter_map(|hit| match &hit.action {
+                Action::Copy(value) => Some(value.as_str()),
+                _ => None,
+            }).collect();
+            if up {
+                assert_eq!(copies, ["169.254.12.34", "02:00:00:00:00:08"]);
+                assert!(ui.y > offline_height.unwrap());
+            } else {
+                assert!(copies.is_empty());
+                assert_eq!(ui.y, *offline_height.get_or_insert(ui.y));
+            }
+        }
+    }
+
+    /// Render both unit and ordering options from synthetic traffic, without sampling processes.
+    #[test]
+    #[ignore]
+    fn network_process_preview() {
+        use super::super::{Kind, MetricsData, NetStatus, ProcInfo};
+        let rows = [
+            ("browser.exe", 24_900_000.0, 1_540_000.0),
+            ("长名称示例-background-service.exe", 520_000.0, 2_500_000.0),
+            ("sync.exe", 64.0, 422_000.0),
+            ("editor.exe", 40_000.0, 0.0),
+        ];
+        let mut data = MetricsData {
+            net_iface: "Ethernet".to_owned(), net_ip: "192.0.2.7".to_owned(),
+            net_rx: rows.iter().map(|r| r.1).sum(), net_tx: rows.iter().map(|r| r.2).sum(),
+            net_history: (0..100).map(|i| (8e6 + ((i * 13) % 17) as f32 * 1.1e6, (i % 7) as f32 * 610_000.0)).collect(),
+            net_total_rx: 7_554_100_000, net_total_tx: 3_856_312_000,
+            net_process_status: NetStatus::Ready, top_n: rows.len(),
+            top_net: rows.iter().map(|&(name, net_rx, net_tx)| ProcInfo {
+                pid: 0, create_time: 0, name: name.into(), net_rx, net_tx,
+                cpu: 0.0, mem: 0, io: 0.0, gpu: 0.0, vram: 0, system: false,
+            }).collect(),
+            ..Default::default()
+        };
+        data.net_ifaces.push(NetIface {
+            luid: 1, guid: Default::default(), alias: data.net_iface.clone(),
+            description: String::new(), kind: "Ethernet", up: true, enabled: true,
+            rx_bps: data.net_rx, tx_bps: data.net_tx, ip: format!("{}/24", data.net_ip),
+            ssid: String::new(), wifi: String::new(), mac: "02:00:00:00:00:07".into(),
+            speed: 1_000_000_000,
+        });
+        data.net_ifaces.push(disconnected_adapter());
+        for (luid, kind) in [(3, "Wi-Fi"), (4, "Mobile")] {
+            data.net_ifaces.push(NetIface { luid, kind, alias: kind.into(), ..disconnected_adapter() });
+        }
+        preview_card(Kind::Net, &data, "net_process");
+        data.net_process_status = NetStatus::AccessDenied;
+        preview_card(Kind::Net, &data, "net_denied");
+    }
+
+    #[test]
+    #[ignore = "requires RobotoMono Nerd Font with the not-equal-variant icon"]
+    fn disconnected_icon_fits_at_common_display_scales() {
+        use super::super::{Canvas, Ui, disconnected_interface};
+        let mut canvas = Canvas::new();
+        let mut theme = crate::widgets::test_theme(crate::widgets::ColorMode::Accent);
+        let (mut icons, mut locks, mut frozen) = (Default::default(), Vec::new(), None);
+        let none = std::collections::HashSet::new();
+        for dpi in [96, 120, 144, 168, 192, 240, 288] {
+            theme.scale = dpi as f32 / 96.0;
+            let side = theme.s(14.0);
+            let width = theme.s(260.0);
+            canvas.resize(width, theme.s(40.0));
+            let mut ui = Ui::new(&mut canvas, &theme, width, &mut icons, &mut locks, &mut frozen, &none, &none, &[]);
+            disconnected_interface(&mut ui, "Ethernet 2", true);
+            let [tip] = ui.tips.as_slice() else { panic!("missing icon tooltip at {dpi} DPI") };
+            assert_eq!((tip.x, tip.w, tip.h), (width - side, side, side));
+            let ink = ui.c.copy_region(tip.x, tip.y, tip.w, tip.h);
+            assert!(ink.iter().any(|pixel| *pixel != 0), "empty icon at {dpi} DPI");
+        }
+    }
+
+    #[test]
+    #[ignore = "renders installed system memory without any process names"]
+    fn memory_ecc_preview() {
+        use super::super::{Kind, MetricsData};
+        use crate::metrics::smbios;
+        let (modules, mem_ecc) = smbios::memory_info();
+        let mut data = MetricsData {
+            mem_summary: smbios::summary(&modules), mem_channels: smbios::channels(&modules),
+            mem_ecc, top_n: 1, ..Default::default()
+        };
+        data.mem.update();
+        data.mem_history.push_back(data.mem.pct);
+        preview_card(Kind::Mem, &data, "memory_ecc");
+    }
+
+    fn preview_card(kind: super::super::Kind, data: &super::super::MetricsData, filename: &str) {
+        use super::super::{Canvas, Color, Kind, Ui, draw_kind};
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/previews");
+        std::fs::create_dir_all(&out).unwrap();
+        for (lang, light) in [("en", false), ("zh", true)] {
+            crate::i18n::set_language(lang);
+            let mut t = crate::widgets::test_theme(crate::widgets::ColorMode::Accent);
+            t.scale = 1.5;
+            t.net_bits = light;
+            t.net_upload_first = !light;
+            t.light = light;
+            if light {
+                t.text = Color::rgb(27, 27, 27);
+                t.dim = t.text.alpha(0.65);
+            }
+            let pad = t.s(PAD_DIP);
+            let w = t.s(WIDTH_DIP) - 2 * pad;
+            let mut c = Canvas::new();
+            c.resize(w, t.s(800.0));
+            let (mut icons, mut locks, mut frozen) = (Default::default(), Vec::new(), None);
+            let none = std::collections::HashSet::new();
+            let expanded = std::collections::HashSet::from(["more:mem".to_owned()]);
+            let mut ui = Ui::new(&mut c, &t, w, &mut icons, &mut locks, &mut frozen, &expanded, &none, &[]);
+            draw_kind(&mut ui, kind, data);
+            if kind == Kind::Net {
+                let expected = if lang == "zh" { "未连接" } else { "disconnected" };
+                let tips: Vec<_> = ui.tips.iter().filter(|tip| tip.text == expected).collect();
+                assert_eq!(tips.len(), data.net_ifaces.iter().filter(|i| !i.up).count());
+                for tip in tips {
+                    let y = tip.y + tip.h / 2;
+                    assert!(tip.contains(tip.x + tip.w / 2, y));
+                    assert!(tip.x > w / 2 && !tip.contains(tip.x - 1, y));
+                    assert!(!tip.contains(tip.x + tip.w, y));
+                    assert_eq!((tip.w, tip.h), (t.s(14.0), t.s(14.0)));
+                }
+            }
+            if kind == Kind::Mem {
+                assert_eq!(ui.frows.iter().any(|r| r.0 == "mem.ecc"), data.mem_ecc.is_some());
+            }
+            let used = ui.y;
+            let mut card = Canvas::new();
+            card.resize(w + 2 * pad, used + 2 * pad);
+            card.blit_rect(&c, 0, 0, w, used, pad, pad);
+            let bg = if light { Color::rgb(248, 248, 248) } else { Color::rgb(28, 28, 28) };
+            card.save_bmp(&out.join(format!("{filename}_{lang}.bmp")), bg).unwrap();
+        }
+        crate::i18n::set_language("en");
+    }
+
     /// `cargo test style_previews -- --ignored`: the battery and CPU popups in every style,
     /// composited over a light-grey acrylic like the one the system material shows over a
     /// bright wallpaper, to target/previews/style_*.bmp.
@@ -99,25 +285,27 @@ mod style_tests {
                 }
                 let accent = if style.system_accent() { crate::util::system_accent_for(light).unwrap() } else { crate::widgets::named_color("blue").unwrap() };
                 let theme = Theme {
-                    text, dim, accent, outline: None, light, scale: 1.25, inner_h: 20, labels: true, font_scale: 1.0, split_pe: true, chart_w: 34.0, bar_w: 3.0,
+                    text, dim, accent, outline: None, light, scale: 1.25, inner_h: 20, labels: true, font_scale: 1.3, split_pe: true, chart_w: 34.0, bar_w: 3.0,
                     modes, net_rx: true, net_tx: true, net_bits: false, net_upload_first: true, temp_f: false, animate: true, battery_hours: 6, style, battery_view: Default::default(),
                 };
                 for kind in 0..2 {
-                    let w = theme.s(if kind == 0 { 400.0 } else { 300.0 } - 28.0);
+                    let pad = theme.s(PAD_DIP);
+                    let w = theme.s(if kind == 0 { 400.0 } else { WIDTH_DIP }) - pad * 2;
                     let mut c = Canvas::new();
                     c.resize(w, theme.s(1000.0));
                     c.clear();
                     let mut icons = crate::procicon::IconCache::default();
                     let (mut locks, mut frozen) = (Vec::new(), None);
                     let expanded = std::collections::HashSet::new();
-                    let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.4, max_rows: None, flipped: Box::leak(Box::new(std::collections::HashSet::new())), fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+                    let flipped = Default::default();
+                    let mut ui = Ui::new(&mut c, &theme, w, &mut icons, &mut locks, &mut frozen, &expanded, &flipped, &[]);
+                    ui.kind = if kind == 0 { crate::widgets::Kind::Battery } else { crate::widgets::Kind::Cpu };
                     if kind == 0 {
                         battery_view::draw(&mut ui, &m.data);
                     } else {
                         draw_cpu(&mut ui, &m.data);
                     }
                     let used = ui.y.min(theme.s(560.0));
-                    let pad = theme.s(14.0);
                     let mut card = Canvas::new();
                     card.resize(w + pad * 2, used + pad * 2);
                     card.clear();
@@ -171,15 +359,16 @@ mod style_tests {
             crate::metrics::push(&mut d.npu_mem_history, if i < 95 { 0.0 } else { 0.023 });
         }
         d.npu = Some(0.99);
-        d.top_npu = vec![ProcInfo { pid: 4242, name: "python.exe".into(), cpu: 0.0, mem: 0, io: 0.0, gpu: 0.99, vram: 1_181_000_000, system: false }];
+        d.top_npu = vec![ProcInfo { pid: 0, create_time: 0, name: "python.exe".into(), cpu: 0.0, mem: 0, io: 0.0, net_rx: 0.0, net_tx: 0.0, gpu: 0.99, vram: 1_181_000_000, system: false }];
         let mut sheet: Vec<Canvas> = Vec::new();
         for light in [false, true] {
             let (text, dim) = if light { (Color::rgb(0x1B, 0x1B, 0x1B), Color::rgba(0x1B, 0x1B, 0x1B, 165)) } else { (Color::rgb(255, 255, 255), Color::rgba(255, 255, 255, 197)) };
             let theme = Theme {
-                text, dim, accent: crate::widgets::named_color("blue").unwrap(), outline: None, light, scale: 1.25, inner_h: 30, labels: true, font_scale: 1.0, split_pe: true, chart_w: 48.0, bar_w: 3.0,
+                text, dim, accent: crate::widgets::named_color("blue").unwrap(), outline: None, light, scale: 1.25, inner_h: 30, labels: true, font_scale: 1.3, split_pe: true, chart_w: 48.0, bar_w: 3.0,
                 modes: [ColorMode::Accent; crate::widgets::MODULE_COUNT], net_rx: true, net_tx: true, net_bits: false, net_upload_first: true, temp_f: false, animate: false, battery_hours: 6, style: crate::style::Style::Windows, battery_view: Default::default(),
             };
-            let w = theme.s(400.0 - 28.0);
+            let pad = theme.s(PAD_DIP);
+            let w = theme.s(WIDTH_DIP) - pad * 2;
             let mut c = Canvas::new();
             c.resize(w, theme.s(700.0));
             c.clear();
@@ -187,12 +376,13 @@ mod style_tests {
             let (mut locks, mut frozen) = (Vec::new(), None);
             let mut expanded = std::collections::HashSet::new();
             expanded.insert("more:npu".to_string());
-            let mut ui = Ui { c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(), icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded, proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(), last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None, anim_bg: Vec::new(), phase: 0.4, max_rows: None, flipped: Box::leak(Box::new(std::collections::HashSet::new())), fold_open: false, fold: Vec::new(), order: &[], drag: None, frows: Vec::new() };
+            let flipped = Default::default();
+            let mut ui = Ui::new(&mut c, &theme, w, &mut icons, &mut locks, &mut frozen, &expanded, &flipped, &[]);
+            ui.kind = crate::widgets::Kind::Npu;
             draw_npu(&mut ui, &d);
             let used = ui.y;
             // the strip's NPU widgets under the popup
             let strip_h = theme.s(48.0);
-            let pad = theme.s(14.0);
             let mut card = Canvas::new();
             card.resize(w + pad * 2, used + strip_h + pad * 3);
             card.clear();
@@ -222,7 +412,7 @@ mod style_tests {
         crate::i18n::set_language("en");
     }
 
-    /// `cargo test --release gpu_preview -- --ignored`: the GPU popup with a made-up load, its fold closed
+    /// `cargo test gpu_preview -- --ignored`: the GPU popup with a made-up load, its fold closed
     /// and open, to target/previews/gpu.bmp.
     #[test]
     #[ignore]
@@ -251,10 +441,11 @@ mod style_tests {
         for light in [false, true] {
             let (text, dim) = if light { (Color::rgb(0x1B, 0x1B, 0x1B), Color::rgba(0x1B, 0x1B, 0x1B, 165)) } else { (Color::rgb(255, 255, 255), Color::rgba(255, 255, 255, 197)) };
             let theme = Theme {
-                text, dim, light, scale: 1.25, inner_h: 30, chart_w: 48.0,
-                ..crate::widgets::test_theme(ColorMode::Accent)
+                text, dim, accent: crate::widgets::named_color("blue").unwrap(), outline: None, light, scale: 1.25, inner_h: 30, labels: true, font_scale: 1.3, split_pe: true, chart_w: 48.0, bar_w: 3.0,
+                modes: [ColorMode::Accent; crate::widgets::MODULE_COUNT], net_rx: true, net_tx: true, net_bits: false, net_upload_first: true, temp_f: false, animate: false, battery_hours: 6, style: crate::style::Style::Windows, battery_view: Default::default(),
             };
-            let w = theme.s(400.0 - 28.0);
+            let pad = theme.s(PAD_DIP);
+            let w = theme.s(WIDTH_DIP) - pad * 2;
             let mut c = Canvas::new();
             c.resize(w, theme.s(900.0));
             c.clear();
@@ -264,15 +455,9 @@ mod style_tests {
             if light {
                 expanded.insert("more:gpu".to_string());
             }
-            let flipped = std::collections::HashSet::new();
-            let mut ui = Ui {
-                c: &mut c, t: &theme, w, y: 0, hover: None, pie: None, tips: Vec::new(), hits: Vec::new(),
-                icons: &mut icons, indent: 0, locks: &mut locks, frozen: &mut frozen, expanded: &expanded,
-                proc_filter: (true, true), mem_bar: false, gpu_by_vram: false, charts: Vec::new(),
-                last_chart: (0, 0, 0, 0), ages: (0.0, 1.0), mouse: None, copied: None, anim: None,
-                anim_bg: Vec::new(), phase: 0.4, max_rows: None, flipped: &flipped, fold_open: false,
-                fold: Vec::new(), order: &[], drag: None, frows: Vec::new(),
-            };
+            let flipped = Default::default();
+            let mut ui = Ui::new(&mut c, &theme, w, &mut icons, &mut locks, &mut frozen, &expanded, &flipped, &[]);
+            ui.kind = crate::widgets::Kind::Gpu;
             draw_gpu(&mut ui, &d);
             let shown = |key: &str| ui.frows.iter().any(|row| row.0 == key);
             for key in ["gpu.engine_3d", "gpu.engine_compute", "gpu.engine_copy", "gpu.engine_decode", "gpu.engine_encode", "gpu.mem_temp"] {
@@ -281,7 +466,6 @@ mod style_tests {
             assert_eq!(shown("gpu.engine_other"), light);
             assert_eq!(shown("gpu.fan"), light);
             let used = ui.y;
-            let pad = theme.s(14.0);
             let mut card = Canvas::new();
             card.resize(w + pad * 2, used + pad * 2);
             card.clear();

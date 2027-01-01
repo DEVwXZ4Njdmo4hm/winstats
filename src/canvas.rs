@@ -81,8 +81,6 @@ pub struct FontSpec {
 pub const FW_NORMAL: i32 = 400;
 pub const FW_SEMIBOLD: i32 = 600;
 const FW_BOLD: i32 = 700;
-/// Not a weight: Windows' symbol font (Segoe Fluent Icons) instead of the UI font.
-pub const FW_ICON: i32 = 1;
 
 pub struct Canvas {
     pub w: i32,
@@ -291,6 +289,46 @@ impl Canvas {
             let (ax, bx) = ((x0 + i as i32 - 1) as f32 + 0.5, (x0 + i as i32) as f32 + 0.5);
             self.draw_line(ax, top_of(cols[i - 1]), bx, top_of(cols[i]), width, line);
         }
+    }
+
+    /// Composite the card behind its contents once layout has established its height.
+    pub fn under_round_rect(&mut self, x: i32, y: i32, w: i32, h: i32, r: f32, fill: Color, stroke: Option<Color>) {
+        let r = r.min(w as f32 / 2.0).min(h as f32 / 2.0).max(0.0);
+        let edge = (r.ceil() as i32).max(1);
+        let background = Self::under_pixel(0, fill, 1.0);
+        for yy in y.max(0)..(y + h).min(self.h) {
+            let middle = yy >= y + edge && yy < y + h - edge;
+            for xx in x.max(0)..(x + w).min(self.w) {
+                let px = &mut self.px[(yy * self.w + xx) as usize];
+                // Most of a card is blank. Only the rim and corners need coverage tests.
+                if xx > x && xx < x + w - 1 && yy > y && yy < y + h - 1
+                    && (middle || (xx >= x + edge && xx < x + w - edge))
+                {
+                    *px = if *px == 0 { background } else { Self::under_pixel(*px, fill, 1.0) };
+                    continue;
+                }
+                let outer = round_rect_coverage(xx, yy, x, y, w, h, r);
+                if outer <= 0.0 {
+                    continue;
+                }
+                if let Some(s) = stroke {
+                    let inner = round_rect_coverage(xx, yy, x + 1, y + 1, w - 2, h - 2, (r - 1.0).max(0.0));
+                    *px = Self::under_pixel(*px, s, (outer - inner).clamp(0.0, 1.0));
+                }
+                *px = Self::under_pixel(*px, fill, outer);
+            }
+        }
+    }
+
+    #[inline]
+    fn under_pixel(d: u32, c: Color, coverage: f32) -> u32 {
+        let room = 255 - (d >> 24);
+        if room == 0 || coverage <= 0.0 {
+            return d;
+        }
+        let a = c.a as f32 / 255.0 * coverage * room as f32 / 255.0;
+        let ch = |shift: u32, v: f32| (((d >> shift) & 0xFF) as f32 + v * a).round().min(255.0) as u32;
+        ch(24, 255.0) << 24 | ch(16, c.r as f32) << 16 | ch(8, c.g as f32) << 8 | ch(0, c.b as f32)
     }
 
     /// Pie slice: angles in radians, 0 at 12 o'clock, clockwise; `start <= end`, end - start <= 2π.
@@ -731,6 +769,11 @@ impl Canvas {
     /// Copy the framebuffer, alpha included, onto a window DC (a non-layered window whose
     /// client area DWM composites with that alpha over a backdrop).
     pub fn paint_dc(&mut self, hdc: HDC) {
+        self.paint_dc_at(hdc, 0, 0);
+    }
+
+    /// Paint a single item at its offset in a shared menu DC.
+    pub fn paint_dc_at(&mut self, hdc: HDC, x: i32, y: i32) {
         if self.dib.as_ref().map(|d| d.w != self.w || d.h != self.h).unwrap_or(true) {
             match Dib::new(self.w, self.h) {
                 Ok(d) => self.dib = Some(d),
@@ -740,7 +783,7 @@ impl Canvas {
         let dib = self.dib.as_mut().unwrap();
         dib.copy_from(&self.px);
         unsafe {
-            let _ = BitBlt(hdc, 0, 0, self.w, self.h, Some(dib.hdc), 0, 0, SRCCOPY);
+            let _ = BitBlt(hdc, x, y, self.w, self.h, Some(dib.hdc), 0, 0, SRCCOPY);
         }
     }
 
@@ -767,6 +810,31 @@ impl Canvas {
                 ULW_ALPHA,
             )
         }
+    }
+}
+
+#[test]
+fn card_background_preserves_content_and_clips_at_the_canvas_edge() {
+    let mut canvas = Canvas::new();
+    canvas.resize(32, 24);
+    let fill = Color::rgba(24, 48, 96, 192);
+    for (x, y, w, h, r) in [(2, 2, 26, 18, 5.5), (-4, -7, 44, 27, 8.0), (3, 5, 1, 2, 0.0)] {
+        canvas.clear();
+        canvas.fill_rect(5, 5, 10, 4, WHITE);
+        canvas.fill_rect(7, 11, 12, 3, WHITE.alpha(0.5));
+        let mut expected = canvas.px.clone();
+        for yy in 0..canvas.h {
+            for xx in 0..canvas.w {
+                let dst = &mut expected[(yy * canvas.w + xx) as usize];
+                let outer = round_rect_coverage(xx, yy, x, y, w, h, r);
+                let inner = round_rect_coverage(xx, yy, x + 1, y + 1, w - 2, h - 2, (r - 1.0).max(0.0));
+                *dst = Canvas::under_pixel(*dst, BLACK, (outer - inner).clamp(0.0, 1.0));
+                *dst = Canvas::under_pixel(*dst, fill, outer);
+            }
+        }
+        canvas.under_round_rect(x, y, w, h, r, fill, Some(BLACK));
+        assert_eq!(canvas.px, expected);
+        assert_eq!(canvas.px[6 * 32 + 8], 0xffff_ffff);
     }
 }
 
@@ -922,7 +990,7 @@ impl FontKey {
             }
             // HarmonyOS Sans SC has a native Bold but no SemiBold.
             (CHINESE, FW_SEMIBOLD) => (CHINESE, FW_BOLD),
-            (SYMBOLS, _) | (_, FW_ICON) => (face, FW_NORMAL),
+            (SYMBOLS, _) => (face, FW_NORMAL),
             _ => (face, spec.weight),
         };
         Self { face, px: spec.px, weight }
@@ -974,19 +1042,6 @@ fn face_available(hdc: HDC, face: &'static str, weight: i32) -> bool {
         let picked = String::from_utf16_lossy(&got[..n.min(got.len())]);
         picked.trim_end_matches('\0').eq_ignore_ascii_case(face)
     }
-}
-
-/// Windows' symbol font: Segoe Fluent Icons (Windows 11), else Segoe MDL2 Assets.
-fn icon_face(hdc: HDC) -> &'static str {
-    static FACE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    FACE.get_or_init(|| {
-        const FLUENT: &str = "Segoe Fluent Icons";
-        if face_available(hdc, FLUENT, FW_NORMAL) {
-            FLUENT
-        } else {
-            "Segoe MDL2 Assets"
-        }
-    })
 }
 
 /// Look up borrowed strings without allocating on each frame. A label normally
@@ -1065,13 +1120,8 @@ impl TextRenderer {
         let mut layout = TextLayout::default();
         let mut descent = 0;
         while let Some(first) = text.chars().next() {
-            let (face, end) = if spec.weight == FW_ICON {
-                (icon_face(self.hdc), text.len())
-            } else {
-                let face = text_face(first);
-                let end = text.find(|ch| text_face(ch) != face).unwrap_or(text.len());
-                (face, end)
-            };
+            let face = text_face(first);
+            let end = text.find(|ch| text_face(ch) != face).unwrap_or(text.len());
             let run: Vec<u16> = text[..end].encode_utf16().collect();
             text = &text[end..];
             let font = FontKey::resolve(self.hdc, face, spec);
@@ -1198,8 +1248,6 @@ mod text_tests {
         assert!(layout.runs[0].font.weight >= FW_SEMIBOLD);
         assert_eq!(layout.runs[1].font.weight, FW_BOLD);
         assert_eq!(layout.runs[2].font.weight, FW_NORMAL);
-        let icon = renderer.layout("\u{e710}", FontSpec { weight: FW_ICON, ..spec });
-        assert_eq!(icon.runs[0].font.weight, FW_NORMAL);
         let glyphs = renderer.render("CPU 处理器⚠", spec).unwrap();
         assert_eq!((glyphs.w, glyphs.h), (layout.w, layout.h));
     }

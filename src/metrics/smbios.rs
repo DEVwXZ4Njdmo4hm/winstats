@@ -1,5 +1,4 @@
-//! Memory modules from the SMBIOS table (structure type 17), read with GetSystemFirmwareTable:
-//! no WMI, no driver, works from Windows 7 on.
+//! Physical memory arrays and modules (SMBIOS types 16 and 17) from GetSystemFirmwareTable.
 
 use windows::Win32::System::SystemInformation::{GetSystemFirmwareTable, RSMB};
 
@@ -49,7 +48,7 @@ fn raw_table() -> Option<Vec<u8>> {
         }
         let mut buf = vec![0u8; size as usize];
         let got = GetSystemFirmwareTable(RSMB, 0, Some(&mut buf));
-        if got == 0 {
+        if got == 0 || got > size {
             return None;
         }
         buf.truncate(got as usize);
@@ -94,20 +93,93 @@ fn smbios_string(strings: &[u8], index: u8) -> String {
     String::new()
 }
 
-pub fn memory_modules() -> Vec<MemModule> {
-    let Some(raw) = raw_table() else { return Vec::new() };
+/// Read the module list and firmware-reported system ECC in one pass at startup.
+pub fn memory_info() -> (Vec<MemModule>, Option<bool>) {
+    let Some(raw) = raw_table() else { return Default::default() };
     // RawSMBIOSData: Used20CallingMethod, MajorVersion, MinorVersion, DmiRevision, Length (u32), table...
-    if raw.len() < 8 {
-        return Vec::new();
+    let Some((header, bytes)) = raw.split_first_chunk::<8>() else { return Default::default() };
+    let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    bytes.get(..len).map(parse_memory).unwrap_or_default()
+}
+
+fn word(record: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([record[offset], record[offset + 1]])
+}
+
+/// Type 17 sizes are in KiB or MiB. 7FFFh delegates to the extended size.
+fn device_size(device: &[u8]) -> Option<u64> {
+    match word(device, 0x0C) {
+        0 => Some(0),
+        0xFFFF | 0x8000 => None,
+        0x7FFF => {
+            let ext = u32::from_le_bytes(device.get(0x1C..0x20)?.try_into().ok()?) & 0x7FFF_FFFF;
+            (ext > 0).then_some(u64::from(ext) << 20)
+        }
+        size if size & 0x8000 != 0 => Some(u64::from(size & 0x7FFF) << 10),
+        size => Some(u64::from(size) << 20),
     }
-    let table = &raw[8..];
+}
+
+/// DMTF DSP0134 §§7.17–7.18. Type 16 identifies the correction method. Extra
+/// bits on a Type 17 device alone could be parity, and DDR5 on-die ECC says
+/// nothing about protection on the memory bus. Require consistent evidence
+/// across populated system RAM slots, in either firmware record order.
+fn system_ecc(records: &[&[u8]]) -> Option<bool> {
+    let mut arrays = std::collections::BTreeMap::new();
+    for &array in records.iter().filter(|r| r[0] == 16) {
+        if array.len() < 0x0F {
+            return None;
+        }
+        let slots = word(array, 0x0D);
+        if slots == 0 || arrays.insert(word(array, 2), (array[5], array[6], slots)).is_some() {
+            return None;
+        }
+    }
+
+    let mut result = None;
+    for &device in records.iter().filter(|r| r[0] == 17) {
+        if device.len() < 0x15 {
+            return None;
+        }
+        let (usage, correction, remaining) = arrays.get_mut(&word(device, 4))?;
+        *remaining = remaining.checked_sub(1)?;
+        if matches!(*usage, 4..=7) || device_size(device)? == 0 {
+            continue; // empty slot or a non-system array (video, flash, NVRAM, cache)
+        }
+        let total = word(device, 8);
+        let data = word(device, 0x0A);
+        if *usage != 3 || total == u16::MAX || data == 0 || total < data {
+            return None;
+        }
+        let ecc = match *correction {
+            5 | 6 if total > data => true, // single-bit or multi-bit ECC
+            3 if total == data => false,   // no hardware correction
+            4 | 7 => false,                // parity and CRC only detect errors
+            _ => return None,
+        };
+        if result.is_some_and(|previous| previous != ecc) {
+            return None;
+        }
+        result = Some(ecc);
+    }
+    if arrays.values().any(|&(usage, _, missing)| usage == 3 && missing != 0) {
+        return None;
+    }
+    result
+}
+
+fn parse_memory(table: &[u8]) -> (Vec<MemModule>, Option<bool>) {
     let mut out = Vec::new();
+    let mut records = Vec::new();
     let mut off = 0usize;
-    while off + 4 <= table.len() {
+    while off < table.len() {
+        if off + 4 > table.len() {
+            return (out, None);
+        }
         let stype = table[off];
         let len = table[off + 1] as usize;
         if len < 4 || off + len > table.len() {
-            break;
+            return (out, None);
         }
         let formatted = &table[off..off + len];
         // strings: NUL-terminated, the area ends with an extra NUL
@@ -115,25 +187,19 @@ pub fn memory_modules() -> Vec<MemModule> {
         while end + 1 < table.len() && !(table[end] == 0 && table[end + 1] == 0) {
             end += 1;
         }
-        let strings = &table[off + len..(end + 2).min(table.len())];
+        if end + 2 > table.len() {
+            return (out, None);
+        }
+        let strings = &table[off + len..end + 2];
         if stype == 127 {
             break;
         }
+        if matches!(stype, 16 | 17) {
+            records.push(formatted);
+        }
         if stype == 17 && len >= 0x15 {
-            let u16_at = |o: usize| u16::from_le_bytes([formatted[o], formatted[o + 1]]);
-            let raw_size = u16_at(0x0C);
-            let mut size = if raw_size == 0xFFFF || raw_size == 0 {
-                0
-            } else if raw_size & 0x8000 != 0 {
-                (raw_size & 0x7FFF) as u64 * 1024
-            } else {
-                raw_size as u64 * 1024 * 1024
-            };
-            if raw_size == 0x7FFF && len >= 0x20 {
-                let ext = u32::from_le_bytes([formatted[0x1C], formatted[0x1D], formatted[0x1E], formatted[0x1F]]);
-                size = (ext & 0x7FFF_FFFF) as u64 * 1024 * 1024;
-            }
-            if size > 0 {
+            let u16_at = |o| word(formatted, o);
+            if let Some(size) = device_size(formatted).filter(|&n| n > 0) {
                 out.push(MemModule {
                     slot: smbios_string(strings, formatted[0x10]),
                     bank: smbios_string(strings, formatted[0x11]),
@@ -148,7 +214,7 @@ pub fn memory_modules() -> Vec<MemModule> {
         }
         off = end + 2;
     }
-    out
+    (out, system_ecc(&records))
 }
 
 /// Channel id of a module from its locator strings: "Controller0-ChannelB-DIMM0" -> "0B",
@@ -225,4 +291,94 @@ pub fn summary(modules: &[MemModule]) -> Option<String> {
     }
     s.push_str(&sizes);
     Some(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Both helpers include the double-NUL terminator of the string area.
+    fn array(handle: u16, usage: u8, correction: u8, slots: u16) -> Vec<u8> {
+        let mut r = vec![0; 0x0F + 2];
+        r[..2].copy_from_slice(&[16, 0x0F]);
+        r[2..4].copy_from_slice(&handle.to_le_bytes());
+        r[5] = usage;
+        r[6] = correction;
+        r[0x0D..0x0F].copy_from_slice(&slots.to_le_bytes());
+        r
+    }
+
+    fn device(array: u16, total: u16, data: u16) -> Vec<u8> {
+        let mut r = vec![0; 0x15 + 2];
+        r[..2].copy_from_slice(&[17, 0x15]);
+        r[4..6].copy_from_slice(&array.to_le_bytes());
+        r[8..10].copy_from_slice(&total.to_le_bytes());
+        r[10..12].copy_from_slice(&data.to_le_bytes());
+        r[12..14].copy_from_slice(&8192u16.to_le_bytes());
+        r[0x12] = 0x22; // DDR5, irrespective of bus ECC
+        r
+    }
+
+    #[test]
+    fn system_ecc_uses_the_correction_method_and_the_memory_bus() {
+        for (method, total, expected) in [
+            (5, 72, true), (6, 80, true), (3, 64, false), (4, 72, false), (7, 64, false),
+        ] {
+            let (modules, ecc) = parse_memory(&[device(1, total, 64), array(1, 3, method, 1)].concat());
+            assert_eq!(ecc, Some(expected));
+            assert_eq!(modules[0].mem_type, "DDR5");
+            assert_eq!(modules[0].size, 8 << 30);
+        }
+    }
+
+    #[test]
+    fn extended_sizes_must_be_present_before_counting_a_module() {
+        let mut slot = device(1, 72, 64);
+        slot[12..14].copy_from_slice(&0x7FFFu16.to_le_bytes());
+        let (modules, ecc) = parse_memory(&[array(1, 3, 5, 1), slot.clone()].concat());
+        assert!(modules.is_empty() && ecc.is_none());
+        slot.resize(0x22 + 2, 0);
+        slot[1] = 0x22;
+        slot[0x1C..0x20].copy_from_slice(&32768u32.to_le_bytes());
+        let (modules, ecc) = parse_memory(&[array(1, 3, 5, 1), slot].concat());
+        assert_eq!(modules[0].size, 32 << 30);
+        assert_eq!(ecc, Some(true));
+    }
+
+    #[test]
+    fn only_populated_system_memory_arrays_affect_ecc() {
+        let mut empty = device(1, u16::MAX, u16::MAX);
+        empty[12..14].fill(0);
+        let records = [
+            array(1, 3, 5, 2), empty, device(1, 72, 64),
+            array(2, 4, 3, 1), device(2, 64, 64), // video memory
+        ];
+        assert_eq!(parse_memory(&records.concat()).1, Some(true));
+        let mixed = [records.concat(), array(3, 3, 3, 1), device(3, 64, 64)].concat();
+        assert_eq!(parse_memory(&mixed).1, None);
+    }
+
+    #[test]
+    fn incomplete_or_conflicting_firmware_never_guesses_ecc() {
+        for (method, total, data) in [
+            (0, 64, 64), (1, 72, 64), (2, 64, 64), (2, 72, 64),
+            (3, 72, 64), (5, 64, 64), (6, 32, 64), (5, u16::MAX, 64), (3, 64, u16::MAX),
+        ] {
+            assert_eq!(parse_memory(&[array(1, 3, method, 1), device(1, total, data)].concat()).1, None);
+        }
+        assert_eq!(parse_memory(&device(1, 72, 64)).1, None);
+        assert_eq!(parse_memory(&[array(1, 3, 5, 1), device(2, 72, 64)].concat()).1, None);
+        assert_eq!(parse_memory(&[array(1, 3, 5, 2), device(1, 72, 64)].concat()).1, None);
+        let table = [array(1, 3, 5, 1), device(1, 72, 64)].concat();
+        for end in 0..table.len() {
+            assert_eq!(parse_memory(&table[..end]).1, None);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn installed_memory_ecc() {
+        let (modules, ecc) = memory_info();
+        println!("Installed memory modules: {}, system ECC: {ecc:?}", modules.len());
+    }
 }

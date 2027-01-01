@@ -2,6 +2,7 @@
 //! Only sampled while the popup is open.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
 use windows::Win32::Foundation::{NTSTATUS, STATUS_INFO_LENGTH_MISMATCH, STATUS_SUCCESS};
@@ -13,7 +14,22 @@ struct UnicodeString {
     buffer: *const u16,
 }
 
-/// Leading part of SYSTEM_PROCESS_INFORMATION (x64 layout); we never read past `working_set_size`.
+impl UnicodeString {
+    /// Process names point into the returned snapshot. Read only a complete,
+    /// aligned UTF-16 string within it, never dereference the embedded pointer.
+    fn decode(&self, snapshot: &[u8]) -> Option<String> {
+        if self.length == 0 || self.length > self.maximum_length {
+            return None;
+        }
+        let start = self.buffer.addr().checked_sub(snapshot.as_ptr().addr())?;
+        let bytes = snapshot.get(start..)?.get(..usize::from(self.length))?;
+        // Every pair of initialized bytes is a valid u16.
+        let (prefix, name, suffix) = unsafe { bytes.align_to::<u16>() };
+        (prefix.is_empty() && suffix.is_empty()).then(|| String::from_utf16_lossy(name))
+    }
+}
+
+/// Fixed header of SYSTEM_PROCESS_INFORMATION (x64 layout).
 #[repr(C)]
 struct SystemProcessInformation {
     next_entry_offset: u32,
@@ -52,9 +68,11 @@ struct SystemProcessInformation {
     other_transfer_count: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ProcInfo {
     pub pid: u32,
+    /// Creation time in Windows FILETIME ticks. Zero denotes an unknown identity.
+    pub create_time: i64,
     pub name: String,
     /// 0..1 of the whole machine
     pub cpu: f32,
@@ -62,12 +80,24 @@ pub struct ProcInfo {
     pub mem: u64,
     /// read + write transfer, bytes/s (all I/O the process does: files, pipes, sockets)
     pub io: f64,
+    /// Network-only traffic in bytes per second, independent of file and pipe I/O.
+    pub net_rx: f64,
+    pub net_tx: f64,
     /// GPU process list only: busiest engine 0..1 and dedicated + shared GPU memory, bytes
     pub gpu: f32,
     pub vram: u64,
     /// run by the system (services, session 0, other accounts such as DWM) rather than the user
     pub system: bool,
 }
+
+impl ProcInfo {
+    pub fn identity(&self) -> (u32, i64) {
+        (self.pid, self.create_time)
+    }
+}
+
+/// PID to image name, system flag and creation time from a single snapshot.
+pub type ProcessNames = HashMap<u32, (String, bool, i64)>;
 
 pub struct Processes {
     /// (pid, create time) -> (cpu time, read+write transfer bytes)
@@ -82,8 +112,8 @@ pub struct Processes {
     pub top_io: Vec<ProcInfo>,
     /// sum of every process's private working set, bytes
     pub mem_total: u64,
-    /// image name and system flag per process id from the last sample (the GPU list)
-    pub names: HashMap<u32, (String, bool)>,
+    /// Shared with the last GPU reading so a later lookup cannot relabel a reused PID.
+    pub names: Arc<ProcessNames>,
     /// which lists show system and user processes (the SYS / USER filter buttons)
     pub show_system: bool,
     pub show_user: bool,
@@ -112,6 +142,19 @@ fn snapshot_result(status: NTSTATUS, returned: u32, current: usize) -> Snapshot 
     }
 }
 
+/// Each header is followed by thread records and the name. Never walk past the
+/// returned snapshot or interpret a short offset as another process header.
+fn process_headers(mut bytes: &[u8]) -> impl Iterator<Item = SystemProcessInformation> {
+    std::iter::from_fn(move || {
+        let header = bytes.first_chunk::<{ size_of::<SystemProcessInformation>() }>()?;
+        // The byte buffer need not be aligned. All header fields are scalars or raw pointers.
+        let row = unsafe { header.as_ptr().cast::<SystemProcessInformation>().read_unaligned() };
+        let next = row.next_entry_offset as usize;
+        bytes = if next >= header.len() { bytes.get(next..).unwrap_or_default() } else { &[] };
+        Some(row)
+    })
+}
+
 impl Processes {
     pub fn new(cores: usize, top_n: usize) -> Self {
         Self {
@@ -124,7 +167,7 @@ impl Processes {
             top_mem: Vec::new(),
             top_io: Vec::new(),
             mem_total: 0,
-            names: HashMap::new(),
+            names: Arc::default(),
             show_system: true,
             show_user: true,
             owners: HashMap::new(),
@@ -155,26 +198,49 @@ impl Processes {
         None
     }
 
+    /// Resolve just the PIDs with traffic. A PID used by a different process
+    /// earlier in the accounting window must not inherit that traffic.
+    pub(super) fn network_rows(&mut self, counts: &super::net_process::Counts, seconds: f64) -> Option<Vec<ProcInfo>> {
+        if counts.is_empty() {
+            return Some(Vec::new());
+        }
+        let len = self.query()?;
+        let snapshot = &self.buf[..len];
+        let mut rows = Vec::with_capacity(counts.len());
+        // Keep cached owners while their exact process lives, including quiet
+        // intervals. Only open a new process handle if it has traffic.
+        let mut owners = HashMap::with_capacity(self.owners.len());
+        for p in process_headers(snapshot) {
+            let pid = p.unique_process_id as u32;
+            let key = (pid, p.create_time);
+            if let Some(&system) = self.owners.get(&key) {
+                owners.insert(key, system);
+            }
+            let Some(c) = counts.get(&pid) else { continue };
+            if p.create_time <= 0 || p.create_time > c.first {
+                continue;
+            }
+            let name = p.image_name.decode(snapshot).unwrap_or_else(|| format!("PID {pid}"));
+            let system = *owners.entry(key).or_insert_with(|| is_system(pid, p.session_id, &self.my_sid));
+            rows.push(ProcInfo {
+                pid, name, create_time: p.create_time, system,
+                net_rx: c.rx as f64 / seconds, net_tx: c.tx as f64 / seconds,
+                ..Default::default()
+            });
+        }
+        self.owners = owners;
+        Some(rows)
+    }
+
     pub fn update(&mut self) {
         let Some(snapshot_len) = self.query() else { return };
         let now = Instant::now();
         let dt = self.prev_at.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(0.0);
         let mut cur: HashMap<(u32, i64), (i64, i64)> = HashMap::new();
         let mut all: Vec<ProcInfo> = Vec::new();
-        let mut off = 0usize;
-        loop {
-            if off + size_of::<SystemProcessInformation>() > snapshot_len {
-                break;
-            }
-            // The snapshot buffer is byte-aligned. Read the bounded header by value.
-            let p = unsafe { self.buf.as_ptr().add(off).cast::<SystemProcessInformation>().read_unaligned() };
+        let snapshot = &self.buf[..snapshot_len];
+        for p in process_headers(snapshot) {
             let pid = p.unique_process_id as u32;
-            let name = if p.image_name.buffer.is_null() || p.image_name.length == 0 {
-                if pid == 0 { "System Idle".to_string() } else { "System".to_string() }
-            } else {
-                let s = unsafe { std::slice::from_raw_parts(p.image_name.buffer, (p.image_name.length / 2) as usize) };
-                String::from_utf16_lossy(s)
-            };
             let t = p.kernel_time + p.user_time;
             let xfer = p.read_transfer_count.saturating_add(p.write_transfer_count);
             let key = (pid, p.create_time);
@@ -187,6 +253,7 @@ impl Processes {
             };
             cur.insert(key, (t, xfer));
             if pid != 0 {
+                let name = p.image_name.decode(snapshot).unwrap_or_else(|| "System".to_owned());
                 let system = match self.owners.get(&key) {
                     Some(v) => *v,
                     None => {
@@ -195,12 +262,8 @@ impl Processes {
                         v
                     }
                 };
-                all.push(ProcInfo { pid, name, cpu, mem: p.working_set_private_size.max(0) as u64, io, gpu: 0.0, vram: 0, system });
+                all.push(ProcInfo { pid, create_time: p.create_time, name, cpu, mem: p.working_set_private_size.max(0) as u64, io, system, ..Default::default() });
             }
-            if p.next_entry_offset == 0 {
-                break;
-            }
-            off += p.next_entry_offset as usize;
         }
         // forget the owners of processes that are gone
         self.owners.retain(|k, _| cur.contains_key(k));
@@ -208,7 +271,7 @@ impl Processes {
         self.prev_at = Some(now);
 
         self.mem_total = all.iter().map(|p| p.mem).sum();
-        self.names = all.iter().map(|p| (p.pid, (p.name.clone(), p.system))).collect();
+        self.names = Arc::new(all.iter().map(|p| (p.pid, (p.name.clone(), p.system, p.create_time))).collect());
         let (show_system, show_user) = (self.show_system, self.show_user);
         all.retain(|p| if p.system { show_system } else { show_user });
         // merge same-name processes (browser tabs etc.) into one row per app
@@ -236,12 +299,12 @@ impl Processes {
 /// The GPU list of one adapter (`luid`; None: all of them): per-process load (busiest engine)
 /// and GPU memory on it, merged by image name like the other lists, busiest first (or the most
 /// video memory first, `by_vram`); processes without GPU work or memory there are left out.
-pub fn top_gpu(load: &HashMap<(u32, u64), f32>, mem: &HashMap<(u32, u64), (u64, u64)>, names: &HashMap<u32, (String, bool)>, filter: (bool, bool), n: usize, by_vram: bool, luid: Option<u64>) -> Vec<ProcInfo> {
+pub fn top_gpu(load: &HashMap<(u32, u64), f32>, mem: &HashMap<(u32, u64), (u64, u64)>, names: &ProcessNames, filter: (bool, bool), n: usize, by_vram: bool, luid: Option<u64>) -> Vec<ProcInfo> {
     top_gpu_in(load, mem, names, filter, n, by_vram, |l| luid.is_none_or(|want| want == l))
 }
 
 /// `top_gpu` over the adapters `mine` picks (the NPUs).
-pub fn top_gpu_in(load: &HashMap<(u32, u64), f32>, mem: &HashMap<(u32, u64), (u64, u64)>, names: &HashMap<u32, (String, bool)>, filter: (bool, bool), n: usize, by_vram: bool, mine: impl Fn(u64) -> bool) -> Vec<ProcInfo> {
+pub fn top_gpu_in(load: &HashMap<(u32, u64), f32>, mem: &HashMap<(u32, u64), (u64, u64)>, names: &ProcessNames, filter: (bool, bool), n: usize, by_vram: bool, mine: impl Fn(u64) -> bool) -> Vec<ProcInfo> {
     let mut per_pid: HashMap<u32, (f32, u64)> = HashMap::new();
     for (&(pid, l), &g) in load {
         if mine(l) {
@@ -260,11 +323,11 @@ pub fn top_gpu_in(load: &HashMap<(u32, u64), f32>, mem: &HashMap<(u32, u64), (u6
             continue;
         }
         // a process that is not in the last snapshot counts as a system one
-        let (name, system) = names.get(&pid).cloned().unwrap_or_else(|| (format!("pid {pid}"), true));
+        let (name, system, create_time) = names.get(&pid).cloned().unwrap_or_else(|| (format!("pid {pid}"), true, 0));
         if !(if system { filter.0 } else { filter.1 }) {
             continue;
         }
-        let e = merged.entry(name.clone()).or_insert(ProcInfo { pid, name, cpu: 0.0, mem: 0, io: 0.0, gpu: 0.0, vram: 0, system });
+        let e = merged.entry(name.clone()).or_insert(ProcInfo { pid, create_time, name, system, ..Default::default() });
         // engines are shared: the app's load is its busiest process, memory adds up
         e.gpu = e.gpu.max(g);
         e.vram += v;
@@ -410,22 +473,88 @@ fn is_system(pid: u32, session: u32, mine: &[u8]) -> bool {
     }
 }
 
-/// Terminate `pid` (the kill button in the popup). False when Windows refuses: system processes
-/// and processes of other users need elevation.
-pub fn kill(pid: u32) -> bool {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+/// Verify that the handle still refers to the instance shown in the pinned row.
+fn same_instance(process: windows::Win32::Foundation::HANDLE, create_time: i64) -> bool {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+    if create_time <= 0 || unsafe { GetProcessTimes(process, &mut created, &mut exit, &mut kernel, &mut user) }.is_err() {
+        return false;
+    }
+    let ticks = (i64::from(created.dwHighDateTime) << 32) | i64::from(created.dwLowDateTime);
+    create_time == ticks
+}
+
+/// Keep the same handle from the creation-time check through termination.
+pub fn kill(pid: u32, create_time: i64) -> bool {
+    use windows::core::Owned;
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
+    if pid == 0 || create_time <= 0 {
+        return false;
+    }
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) else { return false };
-        let ok = TerminateProcess(h, 1).is_ok();
-        let _ = CloseHandle(h);
-        ok
+        let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let h = Owned::new(h);
+        same_instance(*h, create_time) && TerminateProcess(*h, 1).is_ok()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_identity_requires_the_exact_creation_time() {
+        use windows::Win32::System::Threading::GetCurrentProcess;
+        let mut procs = Processes::new(1, 5);
+        let len = procs.query().expect("process snapshot");
+        let snapshot = &procs.buf[..len];
+        let own = process_headers(snapshot).find(|p| p.unique_process_id == std::process::id() as usize).unwrap();
+        assert!(own.image_name.decode(snapshot).is_some_and(|s| !s.is_empty()));
+        let handle = unsafe { GetCurrentProcess() };
+        assert!(same_instance(handle, own.create_time));
+        assert!(!same_instance(handle, own.create_time + 1));
+        assert!(!same_instance(handle, 0));
+    }
+
+    #[test]
+    fn gpu_rows_keep_their_representative_identity_and_reject_unknown_pids() {
+        let names = HashMap::from([(1, ("app".into(), false, 100)), (2, ("app".into(), false, 200))]);
+        let load = HashMap::from([((1, 7), 0.3), ((2, 7), 0.6), ((3, 7), 0.1)]);
+        let rows = top_gpu(&load, &HashMap::new(), &names, (true, true), 5, false, Some(7));
+        assert_eq!(rows.len(), 2);
+        assert!(matches!(rows[0].identity(), (1, 100) | (2, 200)));
+        assert_eq!(rows[1].identity(), (3, 0));
+    }
+
+    #[test]
+    fn process_headers_stop_at_invalid_record_boundaries() {
+        const SIZE: usize = size_of::<SystemProcessInformation>();
+        let mut bytes = [0u8; SIZE * 2];
+        bytes[..4].copy_from_slice(&(SIZE as u32).to_ne_bytes());
+        assert_eq!(process_headers(&bytes).count(), 2);
+        assert_eq!(process_headers(&bytes[..bytes.len() - 1]).count(), 1);
+        for offset in [0u32, 1, SIZE as u32 - 1, u32::MAX] {
+            bytes[..4].copy_from_slice(&offset.to_ne_bytes());
+            assert_eq!(process_headers(&bytes).count(), 1);
+        }
+    }
+
+    #[test]
+    fn process_name_must_fit_the_snapshot() {
+        #[repr(align(2))]
+        struct Aligned([u8; 2]);
+        let word = Aligned(u16::from(b'A').to_ne_bytes());
+        let snapshot = &word.0;
+        let mut name = UnicodeString { length: 2, maximum_length: 4, buffer: snapshot.as_ptr().cast() };
+        assert_eq!(name.decode(snapshot).as_deref(), Some("A"));
+        name.length = 4;
+        assert_eq!(name.decode(snapshot), None);
+        name.length = 1;
+        assert_eq!(name.decode(snapshot), None);
+        name.buffer = std::ptr::null();
+        assert_eq!(name.decode(snapshot), None);
+    }
 
     #[test]
     fn snapshot_errors_cannot_trigger_repeated_buffer_doubling() {

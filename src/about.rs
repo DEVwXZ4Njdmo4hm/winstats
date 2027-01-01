@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub const NAME: &str = "winstats";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const AUTHOR: &str = "Oleksandr Zhabotynskyi";
-const MODIFIED_BY: &str = "Modified by Capri XXI";
+const MODIFIED_BY: &str = concat!("Modified by Capri XXI, Revision ", env!("WINSTATS_REVISION"));
 
 const W_DIP: f32 = 320.0;
 const H_DIP: f32 = 244.0;

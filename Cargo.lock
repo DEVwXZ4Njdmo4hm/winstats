@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "winstats"
-version = "0.3.17"
+version = "0.3.17+R2"
 dependencies = [
  "serde",
  "toml",
