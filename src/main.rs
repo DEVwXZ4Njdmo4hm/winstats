@@ -4,6 +4,7 @@ mod canvas;
 mod config;
 mod diag;
 mod i18n;
+mod launch;
 mod menu;
 #[cfg(test)]
 mod menu_native_test;
@@ -39,7 +40,6 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, Tr
 const WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT};
 use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{w, PCWSTR};
 
@@ -1465,10 +1465,7 @@ unsafe extern "system" fn popup_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
 #[cfg(not(test))]
 fn open_taskmgr() {
     let Some(path) = util::system_file("taskmgr.exe") else { return };
-    let path = windows::core::HSTRING::from(path.as_os_str());
-    unsafe {
-        ShellExecuteW(None, w!("open"), &path, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-    }
+    launch::open(path.as_os_str());
 }
 
 #[cfg(test)]
@@ -1928,12 +1925,7 @@ fn menu_command(cmd: u32) {
         0 => {}
         MENU_EXIT => unsafe { PostQuitMessage(0) },
         MENU_TASKMGR => open_taskmgr(),
-        MENU_CONFIG => {
-            let path = wide(&Config::path().to_string_lossy());
-            unsafe {
-                ShellExecuteW(None, w!("open"), pcwstr(&path), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-            }
-        }
+        MENU_CONFIG => launch::open(Config::path().as_os_str()),
         MENU_ABOUT => {
             with_app(|app| {
                 app.hide_popup("about");
@@ -1984,7 +1976,7 @@ impl App {
         match &action {
             popup::Action::OpenUri(uri) => {
                 self.hide_popup("open settings");
-                util::open_uri(uri);
+                launch::settings(uri);
                 return;
             }
             popup::Action::KeepAwake(on) => {

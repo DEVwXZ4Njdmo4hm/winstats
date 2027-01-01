@@ -1120,7 +1120,16 @@ struct TextRenderer {
 
 impl TextRenderer {
     fn new() -> Self {
-        Self { hdc: unsafe { CreateCompatibleDC(None) }, fonts: Fonts::default() }
+        Self { hdc: HDC::default(), fonts: Fonts::default() }
+    }
+
+    /// Only a new text layout needs a measurement DC. Drawing cached glyphs
+    /// and compositing a canvas of existing pixels need none.
+    fn measurement_dc(&mut self) -> Option<HDC> {
+        if self.hdc.is_invalid() {
+            self.hdc = unsafe { CreateCompatibleDC(None) };
+        }
+        (!self.hdc.is_invalid()).then_some(self.hdc)
     }
 
     /// Measurement and painting use the same runs, including their common baseline.
@@ -1129,27 +1138,31 @@ impl TextRenderer {
         if let Some(layout) = TEXT_CACHE.with_borrow(|cache| cache.get(text, spec)) {
             return layout;
         }
-        let layout = Rc::new(self.layout_uncached(text, spec));
+        // Don't cache a failed allocation: the next frame can retry.
+        let Some(layout) = self.layout_uncached(text, spec) else { return Rc::default() };
+        let layout = Rc::new(layout);
         TEXT_CACHE.with_borrow_mut(|cache| cache.insert(text, spec, Rc::clone(&layout)));
         layout
     }
 
-    fn layout_uncached(&mut self, mut text: &str, spec: FontSpec) -> TextLayout {
+    fn layout_uncached(&mut self, mut text: &str, spec: FontSpec) -> Option<TextLayout> {
         let mut layout = TextLayout::default();
+        if text.is_empty() { return Some(layout); }
+        let hdc = self.measurement_dc()?;
         let mut descent = 0;
         while let Some(first) = text.chars().next() {
             let face = text_face(first);
             let end = text.find(|ch| text_face(ch) != face).unwrap_or(text.len());
             let run: Vec<u16> = text[..end].encode_utf16().collect();
             text = &text[end..];
-            let font = FontKey::resolve(self.hdc, face, spec);
+            let font = FontKey::resolve(hdc, face, spec);
             let mut size = SIZE::default();
             let mut metrics = TEXTMETRICW::default();
             unsafe {
-                let old = SelectObject(self.hdc, self.fonts.get(font).into());
-                let _ = GetTextExtentPoint32W(self.hdc, &run, &mut size);
-                let _ = GetTextMetricsW(self.hdc, &mut metrics);
-                SelectObject(self.hdc, old);
+                let old = SelectObject(hdc, self.fonts.get(font).into());
+                let _ = GetTextExtentPoint32W(hdc, &run, &mut size);
+                let _ = GetTextMetricsW(hdc, &mut metrics);
+                SelectObject(hdc, old);
             }
             layout.runs.push(TextRun { font, text: run, x: layout.w, ascent: metrics.tmAscent });
             layout.w += size.cx;
@@ -1157,7 +1170,7 @@ impl TextRenderer {
             descent = descent.max(metrics.tmDescent);
         }
         layout.h = layout.baseline + descent;
-        layout
+        Some(layout)
     }
 
     /// The coverage mask of a text, from the shared cache when it was drawn before: a popup
@@ -1200,8 +1213,8 @@ impl TextRenderer {
 
 impl Drop for TextRenderer {
     fn drop(&mut self) {
-        unsafe {
-            let _ = DeleteDC(self.hdc);
+        if !self.hdc.is_invalid() {
+            unsafe { let _ = DeleteDC(self.hdc); }
         }
     }
 }
@@ -1243,6 +1256,26 @@ mod rendering_tests {
 #[cfg(test)]
 mod text_tests {
     use super::*;
+
+    #[test]
+    fn measurement_dc_is_lazy_and_reused_only_for_uncached_text() {
+        let f = FontSpec { px: 14, weight: FW_NORMAL };
+        let mut canvas = Canvas::new();
+        canvas.resize(160, 32);
+        canvas.fill_rect(0, 0, 10, 10, BLACK);
+        assert_eq!(canvas.measure_text("", f), (0, 0));
+        assert!(canvas.text.hdc.is_invalid());
+        let size = canvas.draw_text("lazy DC 测试", 0, 0, f, WHITE);
+        let dc = canvas.text.hdc;
+        assert!(!dc.is_invalid() && size.0 > 0 && size.1 > 0);
+        canvas.measure_text("another layout", f);
+        assert_eq!(canvas.text.hdc, dc);
+
+        let mut cached = Canvas::new();
+        cached.resize(160, 32);
+        assert_eq!(cached.draw_text("lazy DC 测试", 0, 0, f, WHITE), size);
+        assert!(cached.text.hdc.is_invalid());
+    }
 
     #[test]
     fn cached_layouts_distinguish_fonts_and_release_glyphs_at_the_limit() {
@@ -1308,6 +1341,7 @@ mod text_tests {
     #[ignore = "requires RobotoMono Nerd Font SemiBold and HarmonyOS Sans SC Bold"]
     fn installed_emphasis_uses_native_weights() {
         let mut renderer = TextRenderer::new();
+        let hdc = renderer.measurement_dc().unwrap();
         let body = FontSpec { px: 20, weight: FW_NORMAL };
         let heading = FontSpec { weight: FW_SEMIBOLD, ..body };
         for (text, weight) in [("Processor 100%", FW_SEMIBOLD), ("处理器负载", FW_BOLD)] {
@@ -1319,9 +1353,9 @@ mod text_tests {
             let mut raw = [0u8; 2];
             // The font file's OS/2 usWeightClass distinguishes a real weight from GDI synthesis.
             let read = unsafe {
-                let old = SelectObject(renderer.hdc, renderer.fonts.get(key).into());
-                let n = GetFontData(renderer.hdc, u32::from_le_bytes(*b"OS/2"), 4, Some(raw.as_mut_ptr().cast()), 2);
-                SelectObject(renderer.hdc, old);
+                let old = SelectObject(hdc, renderer.fonts.get(key).into());
+                let n = GetFontData(hdc, u32::from_le_bytes(*b"OS/2"), 4, Some(raw.as_mut_ptr().cast()), 2);
+                SelectObject(hdc, old);
                 n
             };
             assert_eq!(read, 2);
@@ -1334,6 +1368,7 @@ mod text_tests {
     #[ignore = "requires the two preferred fonts installed locally"]
     fn installed_regular_faces() {
         let mut renderer = TextRenderer::new();
+        let hdc = renderer.measurement_dc().unwrap();
         for (face, sample) in [(LATIN, "RW123"), (CHINESE, "读写↓↑→"), (SYMBOLS, "✕⚠")] {
             let font = renderer.fonts.get(FontKey { face, px: 12, weight: FW_NORMAL });
             let mut name = [0u16; 64];
@@ -1342,11 +1377,11 @@ mod text_tests {
             let n = chars.len() - 1;
             let mut ids = vec![0u16; n];
             unsafe {
-                let old = SelectObject(renderer.hdc, font.into());
-                GetTextFaceW(renderer.hdc, Some(&mut name));
-                let _ = GetTextMetricsW(renderer.hdc, &mut metrics);
-                GetGlyphIndicesW(renderer.hdc, pcwstr(&chars), n as i32, ids.as_mut_ptr(), GGI_MARK_NONEXISTING_GLYPHS);
-                SelectObject(renderer.hdc, old);
+                let old = SelectObject(hdc, font.into());
+                GetTextFaceW(hdc, Some(&mut name));
+                let _ = GetTextMetricsW(hdc, &mut metrics);
+                GetGlyphIndicesW(hdc, pcwstr(&chars), n as i32, ids.as_mut_ptr(), GGI_MARK_NONEXISTING_GLYPHS);
+                SelectObject(hdc, old);
             }
             assert_eq!(String::from_utf16_lossy(&name).trim_end_matches('\0'), face);
             assert_eq!(metrics.tmWeight, FW_NORMAL);

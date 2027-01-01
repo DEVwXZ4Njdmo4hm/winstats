@@ -102,18 +102,22 @@ pub fn load_driver_dll(path: &std::path::Path) -> Option<windows::core::Owned<wi
     }
 }
 
-/// Open a local Windows Settings page.
-pub fn open_uri(uri: &str) {
-    if !uri.starts_with("ms-settings:") {
-        return;
+/// Initialize COM for a shell operation, balancing only successful calls.
+pub fn com() -> windows::core::Result<impl Drop> {
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    struct Apartment(bool);
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            if self.0 { unsafe { CoUninitialize() }; }
+        }
     }
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let target = wide(uri);
-    let r = unsafe { ShellExecuteW(None, w!("open"), pcwstr(&target), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
-    if r.0 as isize <= 32 {
-        log(&format!("open {uri} failed: {}", r.0 as isize));
+    let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    if result == RPC_E_CHANGED_MODE {
+        return Ok(Apartment(false));
     }
+    result.ok()?;
+    Ok(Apartment(true))
 }
 
 /// Windows "Animation effects" (Accessibility > Visual effects) is on.

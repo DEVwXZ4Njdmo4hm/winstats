@@ -5,7 +5,7 @@ mod protection;
 mod shortcuts;
 mod task;
 
-use crate::util::{pcwstr, wide};
+use crate::util::{com, pcwstr, wide};
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -14,7 +14,6 @@ use std::sync::LazyLock;
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::{Authorization::ConvertSidToStringSidW, PSID};
 use windows::Win32::Storage::FileSystem::GetDriveTypeW;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
 use windows::Win32::System::Registry::*;
 use windows::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_FLAG_NO_UI};
@@ -24,21 +23,6 @@ use windows::core::{w, Error, HSTRING, Owned, PCWSTR, PWSTR, Result};
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_VALUE: PCWSTR = w!("winstats");
 const HELPER: &str = "--configure-winstats-logon";
-
-fn com() -> Result<impl Drop> {
-    struct Apartment(bool);
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            if self.0 { unsafe { CoUninitialize() }; }
-        }
-    }
-    let result = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    if result == RPC_E_CHANGED_MODE {
-        return Ok(Apartment(false));
-    }
-    result.ok()?;
-    Ok(Apartment(true))
-}
 
 fn current_user() -> Result<String> {
     let mut sid = crate::metrics::processes::current_sid().ok_or_else(|| Error::from(E_ACCESSDENIED))?;

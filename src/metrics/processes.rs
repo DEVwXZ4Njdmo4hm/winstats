@@ -562,7 +562,7 @@ pub(crate) fn current_sid() -> Option<Vec<u8>> {
 
 /// SID bytes of the account a process runs as.
 /// The caller lends a valid process handle for the duration of this call.
-unsafe fn token_sid(process: windows::Win32::Foundation::HANDLE) -> Option<Vec<u8>> {
+pub(crate) unsafe fn token_sid(process: windows::Win32::Foundation::HANDLE) -> Option<Vec<u8>> {
     use windows::core::Owned;
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::{GetLengthSid, GetTokenInformation, SECURITY_MAX_SID_SIZE, TOKEN_QUERY, TOKEN_USER, TokenUser};

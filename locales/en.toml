@@ -76,6 +76,7 @@ startup_error = "Could not change how winstats starts with Windows. Check your a
 startup_other_copy = "This startup entry belongs to a different copy of winstats. Open that copy to change its startup settings."
 task_manager = "Task Manager"
 open_config = "Open config file"
+open_error = "Could not open this item with standard user permissions. Make sure Windows Explorer is running under your account without administrator privileges."
 reload_config = "Reload config"
 about = "About winstats"
 exit = "Exit"
