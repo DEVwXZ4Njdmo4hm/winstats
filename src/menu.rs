@@ -5,7 +5,7 @@
 mod icons;
 pub use icons::Icon;
 
-use crate::canvas::{Canvas, Color, FontSpec, FW_NORMAL};
+use crate::canvas::{Canvas, Color, FontSpec, FW_NORMAL, FW_SEMIBOLD};
 use crate::util::wide;
 use std::cell::RefCell;
 use windows::Win32::Foundation::*;
@@ -25,13 +25,15 @@ pub struct Item {
     sub: Option<Items>,
     checked: bool,
     enabled: bool,
+    /// A top-level module with at least one active taskbar widget.
+    monitoring: bool,
     icon: Option<Icon>,
     color: Option<Color>,
 }
 
 impl Items {
     pub fn item(&mut self, id: usize, title: &str, checked: bool) -> &mut Item {
-        self.0.push(Item { id, text: title.to_owned(), sub: None, checked, enabled: true, icon: None, color: None });
+        self.0.push(Item { id, text: title.to_owned(), sub: None, checked, enabled: true, monitoring: false, icon: None, color: None });
         self.0.last_mut().unwrap()
     }
 
@@ -56,6 +58,11 @@ impl Item {
         self.color = color;
     }
 
+    pub fn monitoring(&mut self, active: bool) -> &mut Self {
+        self.monitoring = active;
+        self
+    }
+
     pub fn enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
     }
@@ -69,7 +76,12 @@ impl Item {
     }
 
     fn native_label(&self) -> Vec<u16> {
-        wide(&self.text.replace('&', "&&"))
+        // Keep the status readable in high contrast and for accessibility clients.
+        let mut label = self.text.replace('&', "&&");
+        if self.monitoring {
+            label.push_str("  [ON]");
+        }
+        wide(&label)
     }
 }
 
@@ -109,14 +121,14 @@ impl Row {
     fn separator(&self) -> bool {
         self.item.id == 0 && self.child.is_invalid()
     }
-
-    // The accessible name keeps the enabled-module marker. Draw it as an accent dot.
-    fn label(&self) -> &str {
-        self.item.text.strip_suffix("  •").unwrap_or(&self.item.text)
-    }
 }
 
 impl Style {
+    const ON_WIDTH: i32 = 20;
+    const ON_HEIGHT: i32 = 13;
+    const ON_GAP: i32 = 8;
+    const TRAILING: i32 = 38;
+
     fn px(self, dip: i32) -> i32 {
         (dip * self.dpi as i32 + 48) / 96
     }
@@ -133,14 +145,34 @@ impl Style {
         if self.light { Color::rgb(26, 26, 26) } else { Color::rgb(250, 250, 250) }
     }
 
+    fn status_space(self, item: &Item) -> i32 {
+        if item.monitoring { self.px(Self::ON_WIDTH) + self.px(Self::ON_GAP) } else { 0 }
+    }
+
+    fn paint_on(self, c: &mut Canvas, x: i32, mid: i32) {
+        // Use a darker cyan on light menus.
+        let color = if self.light { Color::rgb(0, 105, 113) } else { Color::rgb(60, 231, 236) };
+        let (w, h) = (self.px(Self::ON_WIDTH), self.px(Self::ON_HEIGHT));
+        let y = mid - h / 2;
+        let stroke = self.px(1).max(1);
+        c.fill_rect(x, y, w, stroke, color);
+        c.fill_rect(x, y + h - stroke, w, stroke, color);
+        c.fill_rect(x, y + stroke, stroke, h - 2 * stroke, color);
+        c.fill_rect(x + w - stroke, y + stroke, stroke, h - 2 * stroke, color);
+        let font = FontSpec { px: self.px(10), weight: FW_SEMIBOLD };
+        let tw = c.measure_text("ON", font).0;
+        let (ink_top, ink_h) = c.ink_bounds_y("ON", font);
+        c.draw_text("ON", x + (w - tw) / 2, y + (h - ink_h) / 2 - ink_top, font, color);
+    }
+
     fn measure(self, c: &mut Canvas, row: &Row) -> (i32, i32) {
         if row.separator() {
             return (0, self.px(9));
         }
-        let (width, height) = c.measure_text(row.label(), self.font());
+        let (width, height) = c.measure_text(&row.item.text, self.font());
         // Keep enough room for both languages if switched while the menu stays open.
         let min = if row.item.icon.is_some() { 212 } else { 164 };
-        let width = (width + self.px(84)).clamp(self.px(min), self.px(480));
+        let width = (width + self.px(84) + self.status_space(&row.item)).clamp(self.px(min), self.px(480));
         let height = self.px(30).max(height + self.px(8)) + self.px(4) * (row.first as i32 + row.last as i32);
         (width, height)
     }
@@ -178,12 +210,12 @@ impl Style {
         }
         let x = self.px(39);
         let font = self.font();
-        let label = row.label();
+        let label = &item.text;
         let line = c.measure_text(label, font).1;
-        let max_w = (w - x - self.px(38)).max(1);
-        let (tw, _) = c.draw_text_clipped(label, x, mid - line / 2, max_w, font, ink);
-        if label.len() != item.text.len() {
-            c.fill_circle((x + tw + self.px(10)) as f32, mid as f32, self.px(3) as f32, self.accent);
+        let max_w = (w - x - self.px(Self::TRAILING) - self.status_space(item)).max(1);
+        let (label_w, _) = c.draw_text_clipped(label, x, mid - line / 2, max_w, font, ink);
+        if item.monitoring && !disabled {
+            self.paint_on(c, x + label_w + self.px(Self::ON_GAP), mid);
         }
         if !row.child.is_invalid() {
             let d = self.dpi as f32 / 96.0;
@@ -333,7 +365,7 @@ impl Native {
             if state != u32::MAX && state & MF_HILITE.0 != 0 {
                 current = Some(row.pos);
             }
-            if row.item.enabled && row.label().starts_with(|c: char| c.eq_ignore_ascii_case(&key)) {
+            if row.item.enabled && row.item.text.starts_with(|c: char| c.eq_ignore_ascii_case(&key)) {
                 matches.push(row.pos);
             }
         }
@@ -372,7 +404,7 @@ impl Native {
                 continue;
             };
             let Some(row) = row else { continue };
-            let changed = row.item.text != item.text;
+            let changed = row.item.text != item.text || row.item.monitoring != item.monitoring;
             if changed || row.item.state() != item.state() {
                 changes.push(Change { parent, pos: row.pos, state: item.state(), text: changed.then(|| item.native_label()) });
             }
@@ -609,7 +641,7 @@ mod tests {
                 assert_eq!(state & MF_CHECKED.0 != 0, checked);
             }
             let lang = native.rows.iter().find(|r| r.child == languages).unwrap();
-            assert_eq!(lang.label(), i18n::t("menu.language"));
+            assert_eq!(lang.item.text, i18n::t("menu.language"));
             assert!(lang.last && lang.parent == settings);
             let mut info = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_FTYPE | MIIM_DATA, ..Default::default() };
             unsafe { GetMenuItemInfoW(settings, lang.pos, true, &mut info).unwrap(); }
@@ -622,13 +654,38 @@ mod tests {
     }
 
     #[test]
+    fn monitoring_status_tracks_the_last_active_widget() {
+        i18n::set_language("en");
+        let mut st = test_menu_state();
+        st.cfg.widgets = vec!["cpu_bars".into(), "cpu_line".into(), "gpu".into()];
+        st.gpu_ok = false;
+        let mut native = Native::new(build_menu(&st), false).unwrap();
+        let root = native.root();
+        let cpu = native.rows.iter().find(|r| r.parent == root && r.item.icon == Some(Icon::Cpu)).unwrap().pos;
+        for expected in [true, true, false, true] {
+            for change in native.refresh(build_menu(&st)) {
+                change.apply();
+            }
+            assert_eq!(native.rows.iter().filter(|r| r.item.monitoring).count(), usize::from(expected));
+            let mut buf = [0u16; 64];
+            let n = unsafe { GetMenuStringW(root, cpu, Some(&mut buf), MF_BYPOSITION) };
+            assert_eq!(String::from_utf16_lossy(&buf[..n as usize]), if expected { "CPU  [ON]" } else { "CPU" });
+            if st.cfg.widgets.len() > 1 {
+                st.cfg.widgets.remove(0);
+            } else {
+                st.cfg.widgets.push("cpu_mini".into());
+            }
+        }
+    }
+
+    #[test]
     fn menu_rows_fit_both_languages_and_dpi_settings() {
         let mut st = test_menu_state();
         st.gpu_ok = false;
         for (code, light) in [("en", true), ("zh", false)] {
             i18n::set_language(code);
             st.light = light;
-            for dpi in [96, 120, 144, 192] {
+            for dpi in [96, 120, 144, 168, 192, 240, 288] {
                 st.dpi = dpi;
                 let mut native = Native::new(build_menu(&st), true).unwrap();
                 let style = native.style;
@@ -639,10 +696,17 @@ mod tests {
                         assert!(h > 0 && h < style.px(16));
                         continue;
                     }
-                    let (text_w, text_h) = c.measure_text(row.label(), style.font());
-                    assert!(text_w <= w - style.px(77) && text_h <= h, "{}", row.label());
+                    let (text_w, text_h) = c.measure_text(&row.item.text, style.font());
+                    let room = w - style.px(39) - style.px(Style::TRAILING) - style.status_space(&row.item);
+                    assert!(text_w <= room && text_h <= h, "{}", row.item.text);
                     c.resize(w, h);
                     style.paint(c, row, true, false);
+                    if row.item.monitoring {
+                        let x = style.px(39) + text_w + style.px(Style::ON_GAP);
+                        let mid = (h + if row.first { style.px(4) } else { 0 }) / 2;
+                        let pixels = c.copy_region(x - 1, mid, 2, 1);
+                        assert_ne!(pixels[0], pixels[1], "missing ON border after {}", row.item.text);
+                    }
                 }
             }
         }

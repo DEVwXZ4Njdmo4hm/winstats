@@ -1577,21 +1577,15 @@ fn build_menu(st: &MenuState) -> menu::Menu {
         sub.separator();
         sub.item(MENU_MOVE_BASE + mi * 2, &t("menu.move_left"), false);
         sub.item(MENU_MOVE_BASE + mi * 2 + 1, &t("menu.move_right"), false);
-        let enabled = widgets::CATALOG.iter().any(|(k, n, _)| k == kind && cfg.widgets.iter().any(|w| w == n));
+        let monitoring = widgets::CATALOG.iter().any(|(k, n, _)| k == kind && cfg.widgets.iter().any(|w| w == n));
         let available = match kind {
             Kind::Gpu => gpu_ok,
             Kind::Npu => npu_ok,
             Kind::Battery => battery_ok,
             _ => true,
         };
-        let title = if !available {
-            format!("{}  {}", kind.title(), t("menu.na"))
-        } else if enabled {
-            format!("{}  \u{2022}", kind.title())
-        } else {
-            kind.title().to_string()
-        };
-        menu.submenu(&title, sub).icon(Icon::of(*kind)).enabled(available);
+        let title = if available { kind.title() } else { format!("{}  {}", kind.title(), t("menu.na")) };
+        menu.submenu(&title, sub).icon(Icon::of(*kind)).monitoring(available && monitoring).enabled(available);
     }
     menu.separator();
     // appearance and behaviour in one submenu

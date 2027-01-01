@@ -69,6 +69,90 @@ mod style_tests {
     use super::super::{PAD_DIP, WIDTH_DIP};
     use crate::metrics::net::NetIface;
 
+    #[test]
+    #[ignore]
+    fn memory_fold_preview() {
+        use super::super::{Canvas, Color, Kind, MetricsData, Ui, memory_rows};
+        let gib = |n: f64| (n * (1u64 << 30) as f64) as u64;
+        let mut m = MetricsData { mem_ecc: crate::metrics::smbios::memory_info().1, ..Default::default() };
+        m.mem.pct = 0.61;
+        m.mem.used = gib(38.9);
+        m.mem.total = m.mem.used + gib(24.9);
+        m.mem.commit_used = gib(64.4);
+        m.mem.commit_total = gib(69.8);
+        m.sys.pagefile_used = 145 << 20;
+        m.sys.pagefile_total = 6 << 30;
+        m.sys.hw_reserved = 243 << 20;
+        let expanded = ["more:mem".to_owned()].into();
+        let flipped = ["mem.committed".to_owned()].into();
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/previews");
+        std::fs::create_dir_all(&out).unwrap();
+        for (lang, light) in [("en", false), ("zh", true)] {
+            crate::i18n::set_language(lang);
+            let mut t = crate::widgets::test_theme(crate::widgets::ColorMode::Accent);
+            t.style = crate::style::Style::Windows;
+            t.scale = 1.25;
+            t.light = light;
+            let ink = if light { 0x1B } else { 0xFF };
+            t.text = Color::rgb(ink, ink, ink);
+            t.dim = Color::rgba(ink, ink, ink, t.style.dim_alpha(light));
+            let pad = t.s(PAD_DIP);
+            let w = t.s(WIDTH_DIP) - 2 * pad;
+            let mut c = Canvas::new();
+            c.resize(w, t.s(320.0));
+            let (mut icons, mut locks, mut frozen) = (Default::default(), Vec::new(), None);
+            let mut ui = Ui::new(&mut c, &t, w, &mut icons, &mut locks, &mut frozen, &expanded, &flipped, &[]);
+            ui.kind = Kind::Mem;
+            memory_rows(&mut ui, &m);
+            ui.fold_card("more:mem");
+            let h = ui.y;
+            let mut card = Canvas::new();
+            card.resize(w + 2 * pad, h + 2 * pad);
+            card.blit_rect(&c, 0, 0, w, h, pad, pad);
+            card.save_bmp(&out.join(format!("memory_fold_{lang}.bmp")), t.style.popup_fill(light).unwrap().0).unwrap();
+        }
+        crate::i18n::set_language("en");
+    }
+
+    #[test]
+    #[ignore]
+    fn rate_chart_preview() {
+        use super::super::{Canvas, Color, Kind, MetricsData, Ui};
+        crate::i18n::set_language("en");
+        let mut t = crate::widgets::test_theme(crate::widgets::ColorMode::Accent);
+        t.scale = 1.25;
+        t.light = false;
+        let mb = 1024.0 * 1024.0;
+        let mut data = MetricsData {
+            disk_read: 1.2 * mb, disk_write: 3.4 * mb, net_rx: 2.8 * mb, net_tx: 0.6 * mb,
+            ..Default::default()
+        };
+        for i in 0..240 {
+            let peak = i < 100 && i % 3 != 1;
+            let base = ((i * 13) % 17) as f32 / 17.0;
+            data.disk_history.push_back((base * 4.0e6, if peak { (83.2 * mb) as f32 } else { base * 7.0e6 }));
+            data.net_history.push_back((if peak { 24.0e6 } else { base * 3.0e6 }, base * 1.5e6));
+        }
+        let pad = t.s(PAD_DIP);
+        let w = t.s(WIDTH_DIP) - 2 * pad;
+        let mut c = Canvas::new();
+        c.resize(w, t.s(400.0));
+        let (mut icons, mut locks, mut frozen) = (Default::default(), Vec::new(), None);
+        let none = std::collections::HashSet::new();
+        let mut ui = Ui::new(&mut c, &t, w, &mut icons, &mut locks, &mut frozen, &none, &none, &[]);
+        for kind in [Kind::Disk, Kind::Net] {
+            ui.kind = kind;
+            ui.rates(&data, kind == Kind::Net);
+        }
+        let h = ui.y;
+        let mut sheet = Canvas::new();
+        sheet.resize(w + 2 * pad, h + 2 * pad);
+        sheet.blit_rect(&c, 0, 0, w, h, pad, pad);
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/previews");
+        std::fs::create_dir_all(&out).unwrap();
+        sheet.save_bmp(&out.join("rate_charts.bmp"), Color::rgb(28, 28, 28)).unwrap();
+    }
+
     fn disconnected_adapter() -> NetIface {
         NetIface {
             luid: 2, guid: Default::default(), alias: "Ethernet 2".into(),

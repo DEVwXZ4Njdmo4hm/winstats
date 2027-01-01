@@ -210,6 +210,23 @@ struct FRow {
     extra: Extra,
 }
 
+impl FRow {
+    fn colors(&self, t: &Theme, open: bool) -> (Color, Color) {
+        if !open {
+            return (t.dim, self.color);
+        }
+        if self.on {
+            return (t.text, self.color);
+        }
+        if t.light {
+            return (t.dim, self.color);
+        }
+        // On dark cards, dim ordinary details but preserve load and warning colours.
+        let muted = t.text.alpha(0.55);
+        (muted, if self.color == t.text { muted } else { self.color })
+    }
+}
+
 /// What goes with a row of a "More" fold.
 enum Extra {
     None,
@@ -1608,10 +1625,8 @@ impl Ui<'_> {
         });
     }
 
-    /// Draw the collected fold rows in the user's order. With the fold closed only the on rows;
-    /// with it open all of them, the label of an on row in full text colour and of the others
-    /// dim, a click on the label switching it. Any row can be dragged up or down: the dragged one
-    /// is shaded and a line shows where it goes.
+    /// Expanded cards distinguish pinned rows from details that disappear on collapse.
+    /// Clicking a label changes its pin, and dragging a row changes its position.
     fn flush_fold(&mut self) {
         let rows = std::mem::take(&mut self.fold);
         let keys: Vec<&str> = rows.iter().map(|r| r.key).collect();
@@ -1636,16 +1651,12 @@ impl Ui<'_> {
                 if dragged.is_none() && self.over(self.x0, start, lw, lh) {
                     self.c.fill_round_rect(self.x0 - pad, start, lw + pad, lh, pad as f32, self.t.text.alpha(0.06));
                 }
-                let label = if r.on { self.t.text } else { self.t.dim };
-                match &r.extra {
-                    Extra::Tag(tag, _) => self.tag_row(&r.label, Some(tag), &r.value, label),
-                    _ => self.row_lv(&r.label, &r.value, label, r.color),
-                }
                 self.hits.push(Hit { x: self.x0, y: start, w: lw, h: lh, action: Action::ToggleRow(r.key.to_string()) });
-            } else if let Extra::Tag(tag, _) = &r.extra {
-                self.tag_row(&r.label, Some(tag), &r.value, self.t.dim);
-            } else {
-                self.row_colored(&r.label, &r.value, r.color);
+            }
+            let (label, value) = r.colors(self.t, self.fold_open);
+            match &r.extra {
+                Extra::Tag(tag, _) => self.tag_row(&r.label, Some(tag), &r.value, label, value),
+                _ => self.row_lv(&r.label, &r.value, label, value),
             }
             match r.extra {
                 Extra::None | Extra::Bar(_) => {}
@@ -1727,7 +1738,7 @@ impl Ui<'_> {
 
     /// Process row: name, an optional small dim tag in front of the value, the value.
     fn proc_row(&mut self, label: &str, tag: Option<&str>, value: &str) {
-        self.tag_row(label, tag, value, self.t.text)
+        self.tag_row(label, tag, value, self.t.text, self.t.text)
     }
 
     /// Two right-aligned columns. Measure the actual rates so a wide number borrows
@@ -1758,7 +1769,7 @@ impl Ui<'_> {
     }
 
     /// `row` with a small dim tag in front of the value.
-    fn tag_row(&mut self, label: &str, tag: Option<&str>, value: &str, label_color: Color) {
+    fn tag_row(&mut self, label: &str, tag: Option<&str>, value: &str, label_color: Color, color: Color) {
         let f = self.font(BODY_DIP, FW_NORMAL);
         let (vw, h) = self.c.measure_text(value, f);
         let mut right = self.w - vw - self.t.s(8.0);
@@ -1770,7 +1781,7 @@ impl Ui<'_> {
             right -= self.t.s(6.0);
         }
         self.clipped(label, self.x0 + self.indent, self.y, right - self.indent, f, label_color);
-        self.c.draw_text(value, self.x0 + self.w - vw, self.y, f, self.t.text);
+        self.c.draw_text(value, self.x0 + self.w - vw, self.y, f, color);
         self.y += h + self.t.s(ROW_GAP_DIP);
     }
 
@@ -1904,7 +1915,10 @@ impl Ui<'_> {
 
     /// The basic history plots keep the strip's style and live hover values.
     fn chart_box(&mut self, h_dip: f32) -> (i32, i32, i32, i32) {
-        let h = self.t.s(h_dip);
+        self.chart_box_px(self.t.s(h_dip))
+    }
+
+    fn chart_box_px(&mut self, h: i32) -> (i32, i32, i32, i32) {
         let edge = self.inset;
         let (x0, w) = (self.x0 - edge, self.w + edge * 2);
         if edge == 0 {
@@ -2030,7 +2044,14 @@ impl Ui<'_> {
         let rate = |v| if network { format_net_rate(v, bits) } else { format_bytes_rate(v) };
         self.card_to(true, |ui| {
             ui.two_values([(&first, &rate(lhs), ca, show_a, x), (&second, &rate(rhs), cb, show_b, y)]);
-            let (x, y, w, h) = ui.chart_box(70.0);
+            // Share the original 70 DIP between the scale and the plot. Grid lines,
+            // series and hover tracking all use the same rectangle below the caption.
+            let note = tf("popup.scale", &[("rate", &rate(max as f64))]);
+            let font = ui.font(CAPTION_DIP, FW_NORMAL);
+            let (_, text_h) = ui.clipped(&note, ui.x0, ui.y, ui.w, font, ui.t.dim);
+            let caption_h = text_h + ui.t.s(3.0);
+            ui.y += caption_h;
+            let (x, y, w, h) = ui.chart_box_px(ui.t.s(70.0) - caption_h);
             let fill = ui.t.style.chart_fill() * 0.8;
             let lw = ui.t.s(1.5) as f32;
             for (values, color) in [(&mut a, ca), (&mut b, cb)] {
@@ -2048,9 +2069,6 @@ impl Ui<'_> {
                 }
                 parts.join(" · ")
             });
-            let note = tf("popup.scale", &[("rate", &rate(max as f64))]);
-            let font = ui.font(CAPTION_DIP, FW_NORMAL);
-            ui.c.draw_text_clipped(&note, x + ui.t.s(6.0), y, w - ui.t.s(12.0), font, ui.t.dim);
         });
     }
 
@@ -3218,7 +3236,8 @@ mod tests {
                 draw_kind(&mut ui, Kind::Net, &data);
                 assert_eq!(width + 2 * pad, t.s(300.0));
                 assert_eq!(ui.font(BODY_DIP, FW_NORMAL).px, t.s(11.0));
-                assert_eq!(ui.charts[0].3, t.s(70.0) - 2);
+                let caption_h = ui.c.measure_text("scale", ui.font(super::CAPTION_DIP, FW_NORMAL)).1 + t.s(3.0);
+                assert_eq!(ui.charts[0].3 + caption_h + 2, t.s(70.0));
                 let layout = (ui.y, ui.charts[0], ui.hits.iter().map(|h| (h.x, h.y, h.w, h.h)).collect::<Vec<_>>());
                 assert_eq!(&layout, baseline.get_or_insert_with(|| layout.clone()));
                 let mut buttons = ui.hits.iter().filter(|h| matches!(h.action, Action::ToggleNetSeries(_)));
@@ -3332,6 +3351,45 @@ mod tests {
     }
 
     #[test]
+    fn rate_peaks_and_hover_markers_leave_the_scale_readable() {
+        use super::{CAPTION_DIP, Canvas, FW_NORMAL, MetricsData, Ui};
+        let (mut icons, mut locks, mut frozen) = (Default::default(), Vec::new(), None);
+        let none = std::collections::HashSet::new();
+        let mut canvas = Canvas::new();
+        let mut theme = crate::widgets::test_theme(crate::widgets::ColorMode::Accent);
+        let peak = 83.2 * 1024.0 * 1024.0;
+        for dpi in [96, 120, 144, 192, 288] {
+            theme.scale = dpi as f32 / 96.0;
+            let w = theme.s(272.0);
+            canvas.resize(w, theme.s(180.0));
+            for network in [false, true] {
+                let mut baseline = None;
+                let mut mouse = None;
+                // Keep the scale fixed and move the peak from the right edge to
+                // every sample, then place the hover dot just below the caption.
+                for step in 0..3 {
+                    let mut data = MetricsData::default();
+                    let history = if network { &mut data.net_history } else { &mut data.disk_history };
+                    history.resize(32, if step == 0 { (0.0, 0.0) } else { (peak, peak) });
+                    history.push_back((peak, peak));
+                    canvas.clear();
+                    let mut ui = Ui::new(&mut canvas, &theme, w, &mut icons, &mut locks, &mut frozen, &none, &none, &[]);
+                    ui.mouse = mouse;
+                    ui.rates(&data, network);
+                    let (_, y, _, _) = ui.charts[0];
+                    let fh = ui.c.measure_text("scale", ui.font(CAPTION_DIP, FW_NORMAL)).1;
+                    let text_y = y - 1 - theme.s(3.0) - fh;
+                    let pixels = ui.c.copy_region(theme.s(6.0), text_y, theme.s(110.0), fh);
+                    assert!(pixels.iter().any(|&p| p != pixels[0]));
+                    assert_eq!(&pixels, baseline.get_or_insert_with(|| pixels.clone()));
+                    if step == 1 { mouse = Some((theme.s(18.0), y)); }
+                    if step == 2 { assert!(ui.tips.iter().any(|tip| tip.ax.is_some())); }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn network_value_clicks_follow_the_selected_upload_order() {
         use super::{Action, Canvas, MetricsData, Ui};
         let m = MetricsData { net_history: [(1.0, 2.0)].into(), ..Default::default() };
@@ -3352,6 +3410,31 @@ mod tests {
             assert!(buttons[0].0 < buttons[1].0);
             assert_eq!((buttons[0].1, buttons[1].1), (!upload_first, upload_first));
         }
+    }
+
+    #[test]
+    fn dark_card_details_follow_the_users_pins_and_preserve_warning_colors() {
+        use super::{Canvas, Color, MetricsData, Ui, memory_rows};
+        let mut canvas = Canvas::new();
+        let mut t = crate::widgets::test_theme(crate::widgets::ColorMode::Accent);
+        t.dim = Color::rgba(255, 255, 255, t.style.dim_alpha(false));
+        let mut m = MetricsData::default();
+        m.mem.pct = 0.95;
+        let (mut icons, mut locks, mut frozen) = (Default::default(), Vec::new(), None);
+        let none = std::collections::HashSet::new();
+        let flipped = ["mem.committed".to_string(), "mem.usage".to_string()].into();
+        let mut ui = Ui::new(&mut canvas, &t, 272, &mut icons, &mut locks, &mut frozen, &none, &flipped, &[]);
+        memory_rows(&mut ui, &m);
+        let row = |key| ui.fold.iter().find(|r| r.key == key).unwrap();
+        let muted = t.text.alpha(0.55);
+        assert!(muted.a < t.dim.a);
+        assert_eq!(row("mem.committed").colors(&t, true), (muted, muted));
+        assert_eq!(row("mem.used").colors(&t, true), (t.text, t.text));
+        assert_eq!(row("mem.used").colors(&t, false), (t.dim, t.text));
+        assert_eq!(row("mem.usage").colors(&t, true), (muted, t.usage(0.95, t.text)));
+        let mut light = crate::widgets::test_theme(crate::widgets::ColorMode::Accent);
+        light.light = true;
+        assert_eq!(row("mem.committed").colors(&light, true), (light.dim, light.text));
     }
 
     #[test]

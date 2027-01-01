@@ -100,13 +100,22 @@ fn exercise() {
         let mut baseline = None;
         for i in 0..12 {
             let lang = if i % 2 == 0 { "en" } else { "zh" };
-            st.light = i % 2 == 0;
+            let mixed = matches!(i, 6 | 7);
+            st.light = (i % 2 == 0) != mixed;
+            st.dpi = if mixed { 120 } else { 96 };
+            st.npu_ok = !mixed;
+            st.cfg.widgets = if mixed {
+                ["cpu_bars", "mem", "disk", "net"].map(String::from).to_vec()
+            } else {
+                crate::config::Config::default().widgets
+            };
             st.cfg.language = lang.into();
             i18n::set_language(lang);
             MEASURED.set(0);
             DRAWN.set(0);
             let mut tree = build_menu(&st);
             let panel = match (i / 2) % 3 {
+                0 if mixed => "modules",
                 0 => "root",
                 1 => {
                     tree.preview_panel(menu::Icon::Gear);
@@ -124,12 +133,12 @@ fn exercise() {
             assert_eq!(cmd, 0);
             assert!(MEASURED.get() > 0 && DRAWN.get() > 0, "missing owner-draw notifications");
             if let Some(image) = PREVIEW.take() {
-                if i < 6 {
+                if i < 8 {
                     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/previews");
                     std::fs::create_dir_all(&dir).unwrap();
                     image.save_bmp(&dir.join(format!("menu_{panel}_{lang}.bmp")), BLACK).unwrap();
                 }
-            } else if i < 6 {
+            } else if i < 8 {
                 eprintln!("No native {lang} preview returned by WM_PRINT");
             }
             let process = GetCurrentProcess();
