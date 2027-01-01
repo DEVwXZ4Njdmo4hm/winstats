@@ -14,7 +14,7 @@ Originally written by Oleksandr Zhabotynskyi. Modified by Capri XXI. Licensed un
 - Switched the interface fonts to RobotoMono Nerd Font and HarmonyOS Sans SC.
 - Added **↑** and **↓** for upload and download speeds, with upload first by default. **R** and **W** mark disk reads and writes.
 - Gave the right-click menu and its **Settings** submenu a WinUI 3 look with custom icons.
-- Added a process list to the **Network** card (**requires administrator privileges**).
+- Added a process list to the **Network** card (**requires administrator privileges**). Set **Background sampling** (off by default) to **ON** to track per-process traffic while the card is closed, but doing so will incur some additional performance overhead.
 
 ## Requirements
 
@@ -24,3 +24,17 @@ Install both font families in Windows before you build this fork. The executable
 
 - **RobotoMono Nerd Font** (Regular and SemiBold) provides text, numbers, and the disconnected adapter icon (`U+F098E`).
 - **HarmonyOS Sans SC** (Regular and Bold) is used for Han characters, Bopomofo, CJK punctuation, full-width characters, and symbols.
+
+## Build from source
+
+Install [Git for Windows](https://git-scm.com/downloads/win), [Rust via rustup](https://rustup.rs/), and [Visual Studio Build Tools](https://visualstudio.microsoft.com/downloads/). In the Visual Studio Installer, select **Desktop development with C++** to get the x64 MSVC tools and the Windows SDK.
+
+Run these commands in Developer PowerShell for Visual Studio.
+
+```powershell
+git clone https://github.com/DEVwXZ4Njdmo4hm/winstats.git
+Set-Location winstats
+cargo build --release --locked
+```
+
+The release executable is `target\release\winstats.exe`. You can copy it to a folder of your choice and run it from there.

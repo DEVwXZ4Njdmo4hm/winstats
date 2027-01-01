@@ -50,6 +50,8 @@ const TIMER_ZORDER: usize = 2;
 /// Explorer raises the taskbar a few milliseconds *after* the events it emits
 const TIMER_ZBURST: usize = 3;
 const ZBURST_TICKS: u32 = 14;
+/// Network process accounting is independent of taskbar chart refreshes.
+const TIMER_NET_PROCESSES: usize = 4;
 const MENU_EXIT: usize = 1;
 const MENU_CONFIG: usize = 2;
 const MENU_RELOAD: usize = 3;
@@ -74,6 +76,8 @@ struct App {
     floating: bool,
     /// floating mode: remaining burst checks
     zburst: u32,
+    /// Fall back to the main tick if Windows cannot allocate the network timer.
+    net_timer_failed: bool,
     popup: Popup,
     about: About,
     /// the battery charts in their own window
@@ -261,6 +265,7 @@ fn main() {
             drag: None,
             floating,
             zburst: 0,
+            net_timer_failed: false,
             popup,
             about,
             charts: popup::chart_window::ChartWindow::new(hinstance),
@@ -278,6 +283,7 @@ fn main() {
     });
 
     log!("winstats started (build {}, win11={}, floating={})", util::windows_build(), util::is_windows11(), floating);
+    with_app(App::sync_network_popup);
     with_app(App::tick);
     unsafe {
         SetTimer(Some(hidden), TIMER_ID, cfg.update_ms.max(250), None);
@@ -499,7 +505,35 @@ impl App {
 
     fn hide_popup(&mut self, reason: &str) {
         self.popup.hide(reason);
-        self.metrics.network_popup(false);
+        self.sync_network_popup();
+    }
+
+    fn sync_network_popup(&mut self) {
+        let visible = self.popup.visible && self.popup.kind == Some(Kind::Net);
+        let background = self.cfg.net_background && self.widgets.iter().any(|w| w.kind() == Kind::Net);
+        self.metrics.network_popup(visible, background);
+        self.schedule_network_sample();
+    }
+
+    fn schedule_network_sample(&mut self) {
+        // The popup HWND can be recreated when its backdrop changes.
+        self.net_timer_failed = unsafe {
+            if let Some(ms) = self.metrics.network_delay_ms() {
+                SetTimer(Some(self.hidden), TIMER_NET_PROCESSES, ms, None) == 0
+            } else {
+                let _ = KillTimer(Some(self.hidden), TIMER_NET_PROCESSES);
+                false
+            }
+        };
+    }
+
+    fn network_sample(&mut self) {
+        // A queued message may outlive a close, switch or configuration reload.
+        let redraw = self.metrics.refresh_network_processes();
+        self.schedule_network_sample();
+        if redraw && self.popup.visible && self.popup.kind == Some(Kind::Net) {
+            self.render_popup(false);
+        }
     }
 
     fn render_popup(&mut self, first: bool) {
@@ -508,7 +542,7 @@ impl App {
         self.popup.row_order.clone_from(&self.cfg.popup_order);
         self.popup.render(&theme, theme.light, &self.metrics, first);
         if !self.popup.visible {
-            self.metrics.network_popup(false);
+            self.sync_network_popup();
         }
     }
 
@@ -548,6 +582,10 @@ impl App {
         // of a tick, and it runs on the thread that also animates the battery flow)
         let lists = matches!(self.popup.kind, Some(Kind::Cpu) | Some(Kind::Mem) | Some(Kind::Gpu) | Some(Kind::Npu) | Some(Kind::Disk));
         self.metrics.update(self.popup.visible && lists);
+        if self.net_timer_failed {
+            self.metrics.refresh_network_processes();
+            self.schedule_network_sample();
+        }
         // standby tracking
         let now_unix = util::now_unix();
         if let Some(b) = self.metrics.data.battery {
@@ -850,7 +888,7 @@ impl App {
             RECT { left: bar_rc.left + p0, top: bar_rc.top, right: bar_rc.left + p1, bottom: bar_rc.bottom }
         };
         let opened = self.popup.toggle(kind, wi, anchor, tray_rc);
-        self.metrics.network_popup(self.popup.visible && self.popup.kind == Some(Kind::Net));
+        self.sync_network_popup();
         if opened {
             self.metrics.gpu_details = kind == Kind::Gpu;
             self.metrics.npu_details = kind == Kind::Npu;
@@ -1016,6 +1054,7 @@ impl App {
         self.widgets = widgets::build(&self.cfg.widgets);
         self.metrics = configured_metrics(&self.cfg);
         self.popup.apply_settings(&self.cfg);
+        self.sync_network_popup();
         unsafe {
             SetTimer(Some(self.hidden), TIMER_ID, self.cfg.update_ms.max(250), None);
         }
@@ -1064,6 +1103,10 @@ unsafe extern "system" fn hidden_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
     }
     match msg {
         WM_TIMER => {
+            if wparam.0 == TIMER_NET_PROCESSES {
+                with_app(App::network_sample);
+                return LRESULT(0);
+            }
             if wparam.0 == TIMER_ZORDER {
                 with_app(|app| app.raise_bar());
                 return LRESULT(0);
@@ -1485,6 +1528,7 @@ const MENU_NET_UPLOAD_FIRST: usize = 514;
 const MENU_ANIM_AUTO: usize = 515;
 const MENU_ANIM_ON: usize = 516;
 const MENU_ANIM_OFF: usize = 517;
+const MENU_NET_BACKGROUND: usize = 518;
 /// Language commands follow the order of i18n::LOCALES.
 const MENU_LANG_BASE: usize = 600;
 /// + index in `BatteryView::ALL`: the battery widget's layout
@@ -1573,6 +1617,7 @@ fn build_menu(st: &MenuState) -> menu::Menu {
             units.item(MENU_NET_BITS, &t("menu.bits_per_second"), cfg.net_unit == "bits");
             sub.submenu(&t("menu.speed_units"), units).icon(Icon::Net);
             sub.item(MENU_NET_UPLOAD_FIRST, &t("menu.upload_first"), cfg.net_upload_first);
+            sub.item(MENU_NET_BACKGROUND, &t("menu.net_background"), cfg.net_background);
         }
         sub.separator();
         sub.item(MENU_MOVE_BASE + mi * 2, &t("menu.move_left"), false);
@@ -1819,6 +1864,7 @@ fn local_context_menu() {
         let mut titles = Vec::new();
         collect(menu, &mut titles);
         let order = unsafe { GetMenuState(menu, MENU_NET_UPLOAD_FIRST as u32, MF_BYCOMMAND) };
+        let background = unsafe { GetMenuState(menu, MENU_NET_BACKGROUND as u32, MF_BYCOMMAND) };
         let taskmgr = unsafe { GetMenuState(menu, MENU_TASKMGR as u32, MF_BYCOMMAND) };
         let mut root = 0..unsafe { GetMenuItemCount(Some(menu)) };
         assert!(!root.clone().any(|i| title_at(menu, i) == t("menu.language")));
@@ -1838,9 +1884,14 @@ fn local_context_menu() {
         }
         assert_ne!(order, u32::MAX);
         assert_eq!(order & MF_CHECKED.0 != 0, st.cfg.net_upload_first);
+        assert_ne!(background, u32::MAX);
+        assert_eq!(background & MF_CHECKED.0 != 0, st.cfg.net_background);
         assert_eq!(taskmgr & (MF_DISABLED.0 | MF_GRAYED.0), 0);
         st.cfg.net_upload_first = !st.cfg.net_upload_first;
-        for key in ["menu.settings", "menu.update_interval", "menu.speed_units", "menu.upload_first", "menu.task_manager", "menu.about"] {
+        st.cfg.net_background = !st.cfg.net_background;
+        let network_options = [t("menu.upload_first"), t("menu.net_background")];
+        assert!(titles.windows(2).any(|pair| pair == network_options));
+        for key in ["menu.settings", "menu.update_interval", "menu.speed_units", "menu.task_manager", "menu.about"] {
             assert!(titles.contains(&t(key)), "{key}");
         }
         let text = titles.join("\n").to_lowercase();
@@ -2070,6 +2121,7 @@ impl App {
             MENU_NET_BYTES => self.cfg.net_unit = "bytes".into(),
             MENU_NET_BITS => self.cfg.net_unit = "bits".into(),
             MENU_NET_UPLOAD_FIRST => self.cfg.net_upload_first = !self.cfg.net_upload_first,
+            MENU_NET_BACKGROUND => self.cfg.net_background = !self.cfg.net_background,
             c if (MENU_BATTERY_VIEW_BASE..MENU_BATTERY_VIEW_BASE + widgets::BatteryView::ALL.len()).contains(&c) => {
                 self.cfg.battery_view = widgets::BatteryView::ALL[c - MENU_BATTERY_VIEW_BASE].1.into();
             }
@@ -2174,6 +2226,7 @@ impl App {
         }
         self.cfg.save();
         self.widgets = widgets::build(&self.cfg.widgets);
+        self.sync_network_popup();
         if interval_changed {
             unsafe {
                 SetTimer(Some(self.hidden), TIMER_ID, self.cfg.update_ms.max(250), None);

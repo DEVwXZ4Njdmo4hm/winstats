@@ -296,8 +296,6 @@ pub struct Metrics {
     /// stay readable while the charts move fast
     pub proc_interval_ms: u32,
     proc_at: Option<std::time::Instant>,
-    /// the process lists were just refreshed: the GPU list follows on this tick
-    procs_fresh: bool,
     /// battery / energy meter worker; None on machines without a battery
     pub power_mon: Option<power::PowerMonitor>,
     /// reads the battery popup's firmware and power settings off the UI thread
@@ -395,7 +393,6 @@ impl Metrics {
             disk_temp_at: None,
             proc_interval_ms: 2000,
             proc_at: None,
-            procs_fresh: false,
             control_details: false,
             controls: controls::ControlsWorker::start(),
             // batteries and / or energy meters (CPU package power on desktops too)
@@ -492,7 +489,7 @@ impl Metrics {
     pub fn set_top_n(&mut self, n: usize) {
         self.procs.top_n = n.max(1);
         self.data.top_n = self.procs.top_n;
-        if self.net_monitor.active() {
+        if self.net_monitor.visible() {
             self.net_monitor.filter(&self.procs, &mut self.data);
         }
     }
@@ -509,19 +506,31 @@ impl Metrics {
         self.data.screen_off = s.screen_off;
     }
 
-    /// Network accounting is needed only for a visible network popup. Opening
-    /// it must not start unrelated disk, battery or GPU detail queries.
-    pub fn network_popup(&mut self, visible: bool) {
-        if visible == self.net_monitor.active() {
+    /// Opening a warm card resolves the latest counts before the first paint.
+    pub fn network_popup(&mut self, visible: bool, background: bool) {
+        if !self.net_monitor.set_mode(net_process::Mode::select(visible, background)) {
             return;
         }
-        self.net_monitor.set_active(visible);
         self.data.top_net.clear();
         self.data.net_process_status = net_process::Status::Collecting;
         if visible {
             self.gpu_dev.stop_perf();
             self.read_interfaces();
+            self.refresh_network_processes();
         }
+    }
+
+    pub fn network_delay_ms(&self) -> Option<u32> {
+        self.net_monitor.next_delay_ms(self.proc_interval_ms, self.data.net_process_status)
+    }
+
+    /// No process snapshots, account checks, sorting or UI work in the background.
+    pub fn refresh_network_processes(&mut self) -> bool {
+        if !self.net_monitor.visible() {
+            self.net_monitor.roll_background(self.proc_interval_ms);
+            return false;
+        }
+        self.net_monitor.update(self.proc_interval_ms, &mut self.procs, &mut self.data)
     }
 
     pub fn shutdown_network(&mut self) {
@@ -530,11 +539,18 @@ impl Metrics {
 
     /// Called when the popup opens so the first per-process sample is not garbage.
     pub fn begin_details(&mut self) {
+        if self.control_details {
+            // The battery view needs the current control states and battery
+            // details, but no process lists, volume queries or drive temperatures.
+            self.data.gpu_adapters.clone_from(&self.gpu_dev.adapters);
+            self.data.battery_detail = battery::detail();
+            return;
+        }
         self.procs.reset();
         self.procs.update();
         // the first sample has no rates yet: the next tick refreshes the lists at once
         self.proc_at = None;
-        self.update_details(None);
+        self.update_details(None, false);
     }
 
     /// SYS / USER filter of the process lists; the next tick rebuilds them.
@@ -561,20 +577,20 @@ impl Metrics {
 
     /// Rebuild the process lists now (after a filter change), without a new chart sample.
     pub fn refresh_processes(&mut self) {
-        if self.net_monitor.active() {
+        if self.net_monitor.visible() {
             self.net_monitor.filter(&self.procs, &mut self.data);
             return;
         }
-        self.procs.update();
-        self.proc_at = Some(std::time::Instant::now());
+        self.proc_at = None;
+        if !self.procs.update() {
+            return;
+        }
         let d = &mut self.data;
         d.top_cpu = self.procs.top_cpu.clone();
         d.top_mem = self.procs.top_mem.clone();
         d.top_io = self.procs.top_io.clone();
         // the GPU list follows on the next tick
         d.top_gpu.clear();
-        self.procs_fresh = false;
-        self.proc_at = None;
     }
 
     /// The interfaces changed (adapter plugged / unplugged, link up / down): re-sample now
@@ -592,7 +608,7 @@ impl Metrics {
         d.net_ifaces.clone_from(&self.net.ifaces);
     }
 
-    fn update_details(&mut self, gpu_samples: Option<&[(String, f64)]>) {
+    fn update_details(&mut self, gpu_samples: Option<&[(String, f64)]>, procs_fresh: bool) {
         if self.details.is_none() && !self.details_failed {
             self.details = pdh::Details::new();
             self.details_failed = self.details.is_none();
@@ -625,7 +641,7 @@ impl Metrics {
             }
         }
         if self.gpu_details {
-            if self.procs_fresh {
+            if procs_fresh {
                 let filter = (self.procs.show_system, self.procs.show_user);
                 let load = match (self.gpu_stats.as_mut(), self.pdh.as_ref()) {
                     (Some(st), _) => Some(st.by_pid(self.procs.names.keys().cloned().collect())),
@@ -646,7 +662,7 @@ impl Metrics {
             }
             self.gpu_dev.set_adapter_mem(&sample.gpu_adapter_mem);
         }
-        if self.npu_details && self.procs_fresh {
+        if self.npu_details && procs_fresh {
             if let Some(p) = self.pdh.as_ref() {
                 let filter = (self.procs.show_system, self.procs.show_user);
                 let npus = &d.npus;
@@ -710,7 +726,7 @@ impl Metrics {
         d.net_tx = self.net.tx_bps;
         d.net_total_rx = self.net.total_rx;
         d.net_total_tx = self.net.total_tx;
-        if !self.net_monitor.active() {
+        if !self.net_monitor.visible() {
             d.net_ifaces.clone_from(&self.net.ifaces);
         }
         push(&mut d.net_history, (d.net_rx as f32, d.net_tx as f32));
@@ -825,11 +841,14 @@ impl Metrics {
             d.power_history = h;
         }
         if details {
-            let due = self.proc_at.map_or(true, |t| t.elapsed().as_millis() as u64 + 50 >= self.proc_interval_ms as u64);
-            self.procs_fresh = due;
-            if due {
+            let due = self.proc_at.is_none_or(|t| t.elapsed().as_millis() + 50 >= u128::from(self.proc_interval_ms));
+            // Throttle failed attempts too. Never pair new GPU/NPU counters with
+            // a previous snapshot just because the process timer was due.
+            let procs_fresh = due && {
                 self.proc_at = Some(std::time::Instant::now());
-                self.procs.update();
+                self.procs.update()
+            };
+            if procs_fresh {
                 d.top_cpu = self.procs.top_cpu.clone();
                 d.top_mem = self.procs.top_mem.clone();
                 d.top_io = self.procs.top_io.clone();
@@ -848,10 +867,9 @@ impl Metrics {
                     d.mem_cache = pi.SystemCache as u64 * page;
                 }
             }
-            self.update_details(gpu_samples.as_deref());
-        } else if self.net_monitor.active() {
+            self.update_details(gpu_samples.as_deref(), procs_fresh);
+        } else if self.net_monitor.visible() {
             self.read_interfaces();
-            self.net_monitor.update(self.proc_interval_ms, &mut self.procs, &mut self.data);
         }
     }
 }

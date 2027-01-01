@@ -5,17 +5,16 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use windows::core::{BOOL, Owned, PWSTR};
-use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, FILE_FLAGS_AND_ATTRIBUTES};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{IsWow64Process, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
+use windows::Win32::System::Threading::{IsWow64Process, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SMALLICON};
 use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, LoadImageW, HICON, ICONINFO, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR};
 
-use crate::util::pcwstr;
+use crate::{metrics::processes, util::pcwstr};
 
 /// Premultiplied BGRA pixels, top-down.
 #[derive(Clone)]
@@ -34,35 +33,44 @@ struct CachedIcon {
     last_used: u64,
 }
 
+type Instance = (u32, i64);
+
+#[derive(Default)]
+struct ProcessMeta {
+    path: Option<Rc<str>>,
+    wow64: bool,
+    killable: Option<bool>,
+}
+
 #[derive(Default)]
 pub struct IconCache {
     /// Small and large icons, including failed lookups, share paths with the PID map.
     by_path: [HashMap<Rc<str>, CachedIcon>; 2],
     access: u64,
-    /// pid -> executable path, so the handle dance happens once per process
-    by_pid: HashMap<u32, Option<Rc<str>>>,
-    /// pid -> runs under WOW64 (a 32-bit process on 64-bit Windows)
-    wow64: HashMap<u32, bool>,
-    /// pid -> a handle with terminate rights could be opened
-    killable: HashMap<u32, bool>,
+    /// PID and creation time, as used by the popup's pins and snapshots.
+    by_instance: HashMap<Instance, ProcessMeta>,
 }
 
 impl IconCache {
-    /// The icon of `pid`'s executable, read on first use. `want` is the pixel size the caller
+    fn metadata(&mut self, id: Instance) -> &mut ProcessMeta {
+        self.by_instance.entry(id).or_insert_with(|| process_meta(id).unwrap_or_default())
+    }
+
+    /// The icon of the executable, read on first use. `want` is the pixel size the caller
     /// will draw at; the shell's 32 px icon is taken when the small one would be upscaled.
-    pub fn get(&mut self, pid: u32, want: i32) -> Option<&Image> {
-        let path = self.by_pid.entry(pid).or_insert_with(|| exe_path(pid).map(Rc::from)).as_ref()?;
+    pub fn get(&mut self, id: Instance, want: i32) -> Option<&Image> {
+        let path = self.metadata(id).path.clone()?;
         let large = want > 16;
         let cache = &mut self.by_path[usize::from(large)];
         // Scan only on a miss at capacity. Repeated draws allocate no path strings.
-        if cache.len() >= ICONS_PER_SIZE && !cache.contains_key(path)
+        if cache.len() >= ICONS_PER_SIZE && !cache.contains_key(&path)
             && let Some((oldest, _)) = cache.iter().min_by_key(|(_, entry)| entry.last_used)
         {
             let oldest = Rc::clone(oldest);
             cache.remove(&oldest);
         }
         self.access += 1;
-        let entry = cache.entry(Rc::clone(path)).or_insert_with(|| CachedIcon {
+        let entry = cache.entry(path).or_insert_with_key(|path| CachedIcon {
             image: load_icon(path, large),
             last_used: self.access,
         });
@@ -71,54 +79,39 @@ impl IconCache {
     }
 
     /// True for a 32-bit process on 64-bit Windows.
-    pub fn is_32bit(&mut self, pid: u32) -> bool {
-        *self.wow64.entry(pid).or_insert_with(|| wow64(pid))
+    pub fn is_32bit(&mut self, id: Instance) -> bool {
+        self.metadata(id).wow64
     }
 
     /// True when this user may terminate the process (system and protected processes refuse
     /// a handle with PROCESS_TERMINATE, so no kill button is offered for them).
-    pub fn can_kill(&mut self, pid: u32) -> bool {
-        *self.killable.entry(pid).or_insert_with(|| unsafe {
-            match OpenProcess(PROCESS_TERMINATE, false, pid) {
-                Ok(h) => {
-                    let _ = CloseHandle(h);
-                    true
-                }
-                Err(_) => false,
-            }
-        })
+    pub fn can_kill(&mut self, id: Instance) -> bool {
+        *self.metadata(id).killable.get_or_insert_with(|| processes::can_kill(id.0, id.1))
     }
 
-    /// Forget processes that are no longer listed, so pids reused later get a fresh lookup.
-    pub fn retain_pids(&mut self, alive: &[u32]) {
-        self.by_pid.retain(|pid, _| alive.contains(pid));
-        self.wow64.retain(|pid, _| alive.contains(pid));
-        self.killable.retain(|pid, _| alive.contains(pid));
+    pub fn retain_instances(&mut self, alive: &[Instance]) {
+        self.by_instance.retain(|id, _| alive.contains(id));
     }
 }
 
-fn exe_path(pid: u32) -> Option<String> {
+/// Use a single short-lived query handle for both fields. Cache only the results.
+fn process_meta((pid, created): Instance) -> Option<ProcessMeta> {
+    // GPU counters can outlive a process. A PID alone could identify its successor.
+    if pid == 0 || created <= 0 {
+        return None;
+    }
     unsafe {
-        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let h = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
+        if !processes::same_instance(*h, created) {
+            return None;
+        }
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-        let _ = CloseHandle(h);
-        if ok && len > 0 {
-            Some(String::from_utf16_lossy(&buf[..len as usize]))
-        } else {
-            None
-        }
-    }
-}
-
-fn wow64(pid: u32) -> bool {
-    unsafe {
-        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let ok = QueryFullProcessImageNameW(*h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let path = (ok && len > 0).then(|| Rc::from(String::from_utf16_lossy(&buf[..len as usize])));
         let mut w = BOOL(0);
-        let ok = IsWow64Process(h, &mut w).is_ok();
-        let _ = CloseHandle(h);
-        ok && w.as_bool()
+        let wow64 = IsWow64Process(*h, &mut w).is_ok() && w.as_bool();
+        Some(ProcessMeta { path, wow64, killable: None })
     }
 }
 
@@ -249,23 +242,70 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "run alone to check process-wide handle counts"]
+    fn metadata_queries_release_handles_on_success_and_pid_mismatch() {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount, GetProcessTimes};
+        let process = unsafe { GetCurrentProcess() };
+        let [mut start, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+        unsafe { GetProcessTimes(process, &mut start, &mut exit, &mut kernel, &mut user) }.unwrap();
+        let created = (i64::from(start.dwHighDateTime) << 32) | i64::from(start.dwLowDateTime);
+        let pid = std::process::id();
+        let handles = || {
+            let mut count = 0;
+            unsafe { GetProcessHandleCount(process, &mut count) }.unwrap();
+            count
+        };
+        assert!(process_meta((pid, created)).unwrap().path.is_some());
+        let before = handles();
+        for _ in 0..512 {
+            assert!(process_meta((pid, created)).is_some());
+            assert!(process_meta((pid, created + 1)).is_none());
+        }
+        assert_eq!(handles(), before);
+        println!("1024 metadata queries, stable process handle count {before}");
+    }
+
+    #[test]
+    fn missing_process_identity_does_not_resolve_a_live_pid() {
+        assert!(process_meta((std::process::id(), 0)).is_none());
+    }
+
+    #[test]
+    fn a_reused_pid_does_not_inherit_cached_process_metadata() {
+        let mut cache = IconCache::default();
+        let previous = (42, 100);
+        let current = (42, 200);
+        cache.by_instance.insert(previous, ProcessMeta {
+            path: Some(Rc::from("old")), wow64: true, killable: Some(true),
+        });
+        cache.by_instance.insert(current, ProcessMeta { killable: Some(false), ..Default::default() });
+        cache.retain_instances(&[current]);
+        assert!(!cache.by_instance.contains_key(&previous));
+        assert!(!cache.can_kill(current));
+        assert!(!cache.is_32bit(current));
+        assert!(cache.get(current, 16).is_none());
+    }
+
+    #[test]
     fn icons_are_bounded_by_size_and_recent_entries_survive_pid_churn() {
         let mut cache = IconCache::default();
+        let meta = |name: &str| ProcessMeta { path: Some(Rc::from(name)), ..Default::default() };
         // Synthetic names without a drive letter exercise cached misses without shell I/O.
         for pid in 0..ICONS_PER_SIZE as u32 {
-            cache.by_pid.insert(pid, Some(Rc::from(format!("app{pid}"))));
-            assert!(cache.get(pid, 16).is_none());
-            assert!(cache.get(pid, 32).is_none());
+            cache.by_instance.insert((pid, 1), meta(&format!("app{pid}")));
+            assert!(cache.get((pid, 1), 16).is_none());
+            assert!(cache.get((pid, 1), 32).is_none());
         }
         cache.by_path[0].get_mut("app0").unwrap().image = Some(Image { w: 1, h: 1, px: vec![1] });
-        cache.retain_pids(&[]);
-        assert!(cache.by_pid.is_empty());
+        cache.retain_instances(&[]);
+        assert!(cache.by_instance.is_empty());
 
-        cache.by_pid.insert(10, Some(Rc::from("app0")));
-        assert_eq!(cache.get(10, 16).unwrap().px, [1]);
-        assert!(cache.get(10, 32).is_none());
-        cache.by_pid.insert(11, Some(Rc::from("new")));
-        assert!(cache.get(11, 16).is_none());
+        cache.by_instance.insert((10, 2), meta("app0"));
+        assert_eq!(cache.get((10, 2), 16).unwrap().px, [1]);
+        assert!(cache.get((10, 2), 32).is_none());
+        cache.by_instance.insert((11, 2), meta("new"));
+        assert!(cache.get((11, 2), 16).is_none());
         assert_eq!(cache.by_path[0].len(), ICONS_PER_SIZE);
         assert!(cache.by_path[0].contains_key("app0"));
         assert!(!cache.by_path[0].contains_key("app1"));

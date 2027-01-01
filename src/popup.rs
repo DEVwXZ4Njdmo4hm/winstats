@@ -51,6 +51,17 @@ pub const ANIM_TIMER: usize = 8;
 const ANIM_FRAME_MS: u32 = 15;
 /// process rows kept when a popup has to shrink to fit the screen
 const MIN_ROWS: usize = 3;
+
+/// Fit the list before drawing it. Use the same 22 DIP reduction step as the
+/// old second layout pass, but don't allocate a canvas for all configured rows.
+fn process_row_count(requested: usize, room: i32, row_h: i32, step: i32) -> usize {
+    let n = requested.clamp(1, u32::MAX as usize);
+    // Both factors are at most 32 bits on this x64 build.
+    let excess = (n * row_h as usize).saturating_sub(room.max(0) as usize);
+    let remove = excess.div_ceil(step.min(row_h) as usize);
+    n.saturating_sub(remove).max(MIN_ROWS).min(n)
+}
+
 /// popup width of the battery module, which carries the power-flow diagram
 const BATTERY_WIDTH_DIP: f32 = 780.0;
 const COPY_FLASH_SECS: f32 = 0.8;
@@ -242,6 +253,15 @@ enum Extra {
     Link(&'static str, String),
 }
 
+/// Draggable fold row in content coordinates, spanning its column.
+struct FoldHit {
+    key: &'static str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
 /// The mouse button went down on a row of a "More" fold: a click when it comes up in place,
 /// a drag once the mouse moves.
 struct Press {
@@ -252,6 +272,14 @@ struct Press {
     dragging: bool,
     /// mouse y in content coords
     cy: i32,
+}
+
+impl Press {
+    fn on_row(rows: &[FoldHit], x: i32, y: i32, pad: i32, scroll: i32) -> Option<Self> {
+        let (cx, cy) = (x - pad, y - pad + scroll);
+        let row = rows.iter().find(|r| cx >= r.x && cx < r.x + r.w && cy >= r.y && cy < r.y + r.h)?;
+        Some(Self { x, y, key: row.key.to_owned(), dragging: false, cy })
+    }
 }
 
 /// "01:22", "1:05:09": a time span in minutes and seconds, with hours when it has any.
@@ -314,16 +342,16 @@ fn merge_order(old: &[String], shown: &[String]) -> Vec<String> {
     out
 }
 
-/// Where a dragged row would land: the slot among the other rows (key, y, height) and the y
+/// Where a dragged row would land: the slot among the other rows and the y
 /// of the line that shows it.
-fn drop_slot(rows: &[(String, i32, i32)], key: &str, y: i32) -> (usize, i32) {
+fn drop_slot(rows: &[FoldHit], key: &str, y: i32) -> (usize, i32) {
     let (mut n, mut line) = (0, y);
-    for (_, top, height) in rows.iter().filter(|r| r.0 != key) {
-        if y <= top + height / 2 {
-            return (n, *top);
+    for row in rows.iter().filter(|r| r.key != key) {
+        if y <= row.y + row.h / 2 {
+            return (n, row.y);
         }
         n += 1;
-        line = top + height;
+        line = row.y + row.h;
     }
     (n, line)
 }
@@ -366,8 +394,8 @@ pub struct Popup {
     pub rows_flipped: std::collections::HashSet<String>,
     /// Custom order of the fold rows.
     pub row_order: Vec<String>,
-    /// fold rows of the last render: key, y and height in content coords
-    frows: Vec<(String, i32, i32)>,
+    /// Fold rows of the last render.
+    frows: Vec<FoldHit>,
     /// the mouse button is down on a fold row
     press: Option<Press>,
     /// history charts of the last render (content coords): the mouse over one shows its values
@@ -725,9 +753,8 @@ impl Popup {
         if !self.in_view(y) {
             return false;
         }
-        let cy = y - self.pad + self.scroll;
-        let Some(row) = self.frows.iter().find(|r| cy >= r.1 && cy < r.1 + r.2) else { return false };
-        self.press = Some(Press { x, y, key: row.0.clone(), dragging: false, cy });
+        let Some(press) = Press::on_row(&self.frows, x, y, self.pad, self.scroll) else { return false };
+        self.press = Some(press);
         true
     }
 
@@ -747,11 +774,11 @@ impl Popup {
         let (slot, _) = drop_slot(&self.frows, &p.key, y - self.pad + self.scroll);
         let mut shown: Vec<String> = Vec::new();
         for r in &self.frows {
-            if r.0 != p.key && !shown.contains(&r.0) {
-                shown.push(r.0.clone());
+            if r.key != p.key && !shown.iter().any(|key| key == r.key) {
+                shown.push(r.key.to_owned());
             }
         }
-        let before: Vec<String> = self.frows.iter().map(|r| r.0.clone()).collect();
+        let before: Vec<_> = self.frows.iter().map(|r| r.key).collect();
         shown.insert(slot.min(shown.len()), p.key.clone());
         if shown == before {
             return Some(None);
@@ -1001,7 +1028,8 @@ impl Popup {
         }
 
         let shape = Some((kind, m.net_ifaces.len(), m.disks.len(), m.drives.len()));
-        if shape != self.shape {
+        let shape_changed = shape != self.shape;
+        if shape_changed {
             self.shape = shape;
             self.locked_h = 0;
         }
@@ -1020,8 +1048,12 @@ impl Popup {
             _ => None,
         };
         let phase = self.anim_epoch.elapsed().as_secs_f32();
-        let mut canvas_h = if self.content.w == w - pad * 2 { self.content.h } else { t.s(900.0) };
-        let mut max_rows: Option<usize> = None;
+        // Don't keep clearing a previous module's oversized canvas on every mouse move.
+        let mut canvas_h = if !shape_changed && self.content.w == w - pad * 2 {
+            self.content.h
+        } else {
+            t.s(900.0)
+        };
         let mut attempt = 0;
         let end_y = loop {
             attempt += 1;
@@ -1036,30 +1068,16 @@ impl Popup {
             ui.mouse = self.mouse;
             ui.copied = copied.clone();
             ui.phase = phase;
-            ui.max_rows = max_rows;
+            ui.available_h = avail;
             ui.history = history;
             ui.time_from(m);
             ui.drag = self.press.as_ref().filter(|p| p.dragging).map(|p| (p.key.clone(), p.cy));
             draw_kind(&mut ui, kind, m);
             // layout cursor, not painted pixels: reserved (empty) rows count too
             let y = ui.y;
-            if attempt < 10 {
-                // the canvas first: a popup without process rows (battery) only scrolls, and
-                // spending the attempts on rows that change nothing cut its content off
-                if y > canvas_h {
-                    canvas_h = y + t.s(16.0);
-                    continue;
-                }
-                if y > avail && (matches!(kind, Kind::Cpu | Kind::Gpu | Kind::Npu | Kind::Mem | Kind::Disk)
-                    || kind == Kind::Net && matches!(m.net_process_status, NetStatus::Ready)) {
-                    let cur = max_rows.unwrap_or(m.top_n);
-                    let row = t.s(22.0);
-                    let next = cur.saturating_sub(((y - avail + row - 1) / row) as usize).max(MIN_ROWS);
-                    if next < cur {
-                        max_rows = Some(next);
-                        continue;
-                    }
-                }
+            if y > canvas_h && attempt < 10 {
+                canvas_h = y + t.s(16.0);
+                continue;
             }
             self.anim = ui.anim.take();
             self.anim_bg_content = std::mem::take(&mut ui.anim_bg);
@@ -1301,8 +1319,8 @@ struct Ui<'a> {
     anim_bg: Vec<u32>,
     /// animation clock, seconds
     phase: f32,
-    /// process rows that fit on the screen; None = as configured
-    max_rows: Option<usize>,
+    /// Visible content height, independent of the backing canvas used for scrolling.
+    available_h: i32,
     /// rows of the "More" folds moved from their default place
     flipped: &'a std::collections::HashSet<String>,
     /// the "More" fold of the popup being drawn is open: every `frow` shows, a click on a label
@@ -1314,8 +1332,8 @@ struct Ui<'a> {
     order: &'a [String],
     /// the fold row being dragged and the mouse y (content coords)
     drag: Option<(String, i32)>,
-    /// fold rows drawn: key, y, height (rows sharing a key as one)
-    frows: Vec<(String, i32, i32)>,
+    /// Fold rows drawn (rows sharing a key as one).
+    frows: Vec<FoldHit>,
     /// history charts drawn, for the values under the mouse
     charts: Vec<(i32, i32, i32, i32)>,
     /// the area of the graph box drawn last
@@ -1337,6 +1355,7 @@ impl<'a> Ui<'a> {
         flipped: &'a std::collections::HashSet<String>,
         order: &'a [String],
     ) -> Self {
+        let available_h = c.h;
         Ui {
             c,
             t,
@@ -1364,7 +1383,7 @@ impl<'a> Ui<'a> {
             anim: None,
             anim_bg: Vec::new(),
             phase: 0.0,
-            max_rows: None,
+            available_h,
             flipped,
             fold_open: false,
             fold: Vec::new(),
@@ -1682,12 +1701,12 @@ impl Ui<'_> {
             }
             // rows sharing a key (one per fan) are one block
             match self.frows.last_mut() {
-                Some(last) if last.0 == r.key && last.1 + last.2 == start => last.2 = self.y - start,
-                _ => self.frows.push((r.key.to_string(), start, self.y - start)),
+                Some(last) if last.key == r.key && last.y + last.h == start => last.h = self.y - start,
+                _ => self.frows.push(FoldHit { key: r.key, x: 0, y: start, w: self.c.w, h: self.y - start }),
             }
         }
         if let Some((key, my)) = self.drag.clone() {
-            if self.frows.iter().any(|r| r.0 == key) {
+            if self.frows.iter().any(|r| r.key == key) {
                 let (_, ly) = drop_slot(&self.frows, &key, my);
                 let ly = ly - self.t.s(3.0);
                 self.c.fill_round_rect(self.x0 - pad, ly - self.t.s(1.0), self.w + pad * 2, self.t.s(2.0).max(2), self.t.s(1.0) as f32, self.t.accent);
@@ -1886,6 +1905,12 @@ impl Ui<'_> {
 
     fn clickable(&mut self, from_y: i32, action: Action) {
         self.hits.push(Hit { x: self.x0, y: from_y, w: self.w, h: self.y - from_y, action });
+    }
+
+    /// A device toggle covers the card but never the gap before the next device.
+    fn clickable_card(&mut self, from_y: i32, action: Action) {
+        let h = self.y - from_y - self.t.s(CARD_GAP_DIP);
+        self.hits.push(Hit { x: self.x0, y: from_y, w: self.w, h, action });
     }
 
     /// Text colour for a row that can be switched off: full when on, faded when off.
@@ -2250,12 +2275,13 @@ impl Ui<'_> {
 
     /// Reserve `n` process rows, each with a pinnable icon and a kill button when pinned.
     fn processes(&mut self, list: &[crate::metrics::processes::ProcInfo], mode: ProcMode, n: usize) {
-        // fewer rows when the popup would not fit on the screen
-        let n = self.max_rows.map_or(n, |m| n.min(m)).max(1);
         let text_h = self.c.measure_text("X", self.font(BODY_DIP, FW_NORMAL)).1;
         let icon = self.t.s(16.0);
         let gap = self.t.s(ROW_GAP_DIP).max(icon + self.t.s(7.0) - text_h);
         let row_h = text_h + gap;
+        // Process lists are the final section. An empty list omits the last icon gap.
+        let tail = if list.is_empty() && self.locks.is_empty() { gap - self.t.s(ROW_GAP_DIP) } else { 0 };
+        let n = process_row_count(n, self.available_h - self.y + tail, row_h, self.t.s(22.0));
         let (x0, side) = (self.x0, self.t.s(8.0));
         // while the mouse is over the list its rows stay where they are (values still update)
         let list_top = self.y - gap / 2;
@@ -2274,9 +2300,9 @@ impl Ui<'_> {
         });
         let latest = list;
         let list = shown.as_deref().unwrap_or(list);
-        let pinned: Vec<_> = self.locks.iter().map(|l| l.snap.identity()).collect();
-        let alive: Vec<_> = list.iter().map(|p| p.pid).chain(pinned.iter().map(|id| id.0)).collect();
-        self.icons.retain_pids(&alive);
+        let pinned: Vec<_> = self.locks.iter().filter(|l| l.row < n).map(|l| l.snap.identity()).collect();
+        let alive: Vec<_> = list.iter().map(|p| p.identity()).chain(pinned.iter().copied()).collect();
+        self.icons.retain_instances(&alive);
         if list.is_empty() && self.locks.is_empty() {
             let f = self.font(10.5, FW_NORMAL);
             let text = t(match mode {
@@ -2318,7 +2344,7 @@ impl Ui<'_> {
             if icon > 0 && p.pid != 0 {
                 let iy = self.y + (text_h - icon) / 2;
                 let box_w = icon;
-                if locked && p.create_time > 0 && self.icons.can_kill(p.pid) {
+                if locked && p.create_time > 0 && self.icons.can_kill(p.identity()) {
                     // kill button in place of the icon
                     let over = self.mouse.is_some_and(|(mx, my)| mx >= x0 && mx < x0 + box_w && my >= iy && my < iy + icon);
                     let col = if over { Color::rgb(0xE5, 0x48, 0x48) } else { self.t.text.alpha(0.75) };
@@ -2330,12 +2356,12 @@ impl Ui<'_> {
                     let f = self.font(CAPTION_DIP, FW_NORMAL);
                     self.tips.push(Tip { ax: None, x: x0, y: iy, w: box_w, h: icon, font: f, text: t("popup.kill_process") });
                     self.hits.push(Hit { x: x0, y: iy, w: box_w, h: icon, action: Action::KillProc(p.pid, p.create_time) });
-                } else if let Some(img) = self.icons.get(p.pid, icon) {
+                } else if let Some(img) = self.icons.get(p.identity(), icon) {
                     self.c.draw_image(&img.px, img.w, img.h, x0, iy, icon, icon);
                 }
                 self.indent = box_w + self.t.s(12.0);
             }
-            let tag = if p.pid != 0 && self.icons.is_32bit(p.pid) { Some(t("popup.bits32")) } else { None };
+            let tag = if p.pid != 0 && self.icons.is_32bit(p.identity()) { Some(t("popup.bits32")) } else { None };
             match mode {
                 ProcMode::Net => {
                     // A pinned or hovered row may have dropped out of the newest
@@ -2985,7 +3011,7 @@ fn draw_net(ui: &mut Ui, m: &MetricsData) {
         status => {
             *ui.frozen = None;
             ui.locks.clear();
-            ui.icons.retain_pids(&[]);
+            ui.icons.retain_instances(&[]);
             // Keep the section title above the explanation, without table controls.
             ui.section(&t("popup.top_processes"));
             let key = match status {
@@ -3065,7 +3091,7 @@ fn interfaces(ui: &mut Ui, m: &MetricsData) {
                 ui.info_row(&[(speed, None)], "", dc);
             }
         });
-        ui.clickable(start, Action::ToggleNet(i.alias.clone()));
+        ui.clickable_card(start, Action::ToggleNet(i.alias.clone()));
     }
 }
 
@@ -3152,7 +3178,7 @@ fn physical_disks(ui: &mut Ui, m: &MetricsData) {
                 ui.info_row(&segs, " · ", vc);
             }
         });
-        ui.clickable(start, Action::ToggleDisk(d.model.clone()));
+        ui.clickable_card(start, Action::ToggleDisk(d.model.clone()));
     }
 }
 
@@ -3321,7 +3347,7 @@ mod tests {
                     assert!(ui.hits.iter().any(|h| matches!(h.action, Action::ToggleRow(_))));
                 }
                 if kind == Kind::Cpu {
-                    let row = |key| ui.frows.iter().find(|r| r.0 == key).unwrap().1;
+                    let row = |key| ui.frows.iter().find(|r| r.key == key).unwrap().y;
                     assert!(row("cpu.system_user") < row("cpu.load"));
                 }
             }
@@ -3499,6 +3525,45 @@ mod tests {
     }
 
     #[test]
+    fn process_lists_fit_before_allocating_or_drawing_rows() {
+        use super::{MIN_ROWS, process_row_count};
+        for dpi in [96, 120, 144, 168, 192, 240, 288] {
+            let px = |dip: i32| (dpi * dip + 48) / 96;
+            let row = px(16) + px(7);
+            let step = px(22);
+            for requested in [1, 2, 5, 8, 10, 15, 20] {
+                for room in -10..=row * 21 {
+                    // The previous layout repeatedly discarded overflowing rows.
+                    let mut before = requested;
+                    while before > MIN_ROWS && before as i32 * row > room {
+                        let overflow = before as i32 * row - room;
+                        before = before.saturating_sub(((overflow + step - 1) / step) as usize).max(MIN_ROWS);
+                    }
+                    assert_eq!(process_row_count(requested, room, row, step), before);
+                }
+            }
+            assert_eq!(process_row_count(u32::MAX as usize, 1080, row, step), MIN_ROWS);
+        }
+    }
+
+    #[test]
+    fn a_pin_below_the_visible_list_does_not_hide_an_active_row() {
+        use super::{Canvas, Lock, ProcMode, Ui};
+        let t = crate::widgets::test_theme(crate::widgets::ColorMode::Accent);
+        let mut c = Canvas::new();
+        c.resize(272, 100);
+        let process = network_process();
+        let mut locks = vec![Lock { row: 7, snap: process.clone() }];
+        let (mut icons, mut frozen) = (Default::default(), None);
+        let none = std::collections::HashSet::new();
+        let mut ui = Ui::new(&mut c, &t, 272, &mut icons, &mut locks, &mut frozen, &none, &none, &[]);
+        ui.processes(std::slice::from_ref(&process), ProcMode::Net, 8);
+        // The clipped process name has a tooltip only if its row was drawn.
+        assert!(ui.tips.iter().any(|tip| tip.text == process.name));
+        assert_eq!(ui.locks[0].row, 7);
+    }
+
+    #[test]
     fn process_traffic_keeps_the_graph_and_respects_the_row_limit() {
         use super::{Action, Canvas, Kind, MetricsData, NetStatus, Ui, draw_kind};
         let mut data = MetricsData {
@@ -3519,7 +3584,9 @@ mod tests {
             data.net_process_status = status;
             canvas.clear();
             let mut ui = Ui::new(&mut canvas, &t, 272, &mut icons, &mut locks, &mut frozen, &none, &none, &[]);
-            ui.max_rows = limit;
+            if let Some(rows) = limit {
+                ui.available_h = rows * t.s(23.0);
+            }
             draw_kind(&mut ui, Kind::Net, &data);
             assert_eq!(ui.charts.len(), 1);
             assert_eq!(ui.charts[0], *graph.get_or_insert(ui.charts[0]));
@@ -3601,7 +3668,8 @@ mod tests {
         assert_eq!(merge_order(&v(&["gpu.a", "x", "limit", "y"]), &v(&["y", "x"])), v(&["gpu.a", "y", "x", "limit"]));
         assert_eq!(merge_order(&[], &v(&["b", "a"])), v(&["b", "a"]));
         // rows at y 0, 10, 20 (height 10): dragging "a" below the middle of "c" puts it last
-        let rows = vec![("a".to_string(), 0, 10), ("b".to_string(), 10, 10), ("c".to_string(), 20, 10)];
+        let row = |key, y| super::FoldHit { key, x: 0, y, w: 100, h: 10 };
+        let rows = [row("a", 0), row("b", 10), row("c", 20)];
         assert_eq!(drop_slot(&rows, "a", 27), (2, 30));
         assert_eq!(drop_slot(&rows, "c", 3), (0, 0));
         assert_eq!(drop_slot(&rows, "c", 12), (1, 10));

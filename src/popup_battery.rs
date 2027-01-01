@@ -269,7 +269,11 @@ fn column(ui: &mut Ui, x: i32, w: i32, top: i32, f: &dyn Fn(&mut Ui)) -> i32 {
         (col.hits, col.tips, col.frows, col.y)
     };
     ui.c.blit_rect(&c, 0, 0, w, used, x, top);
-    ui.frows.extend(frows.into_iter().map(|(k, y, h)| (k, y + top, h)));
+    ui.frows.extend(frows.into_iter().map(|mut row| {
+        row.x += x;
+        row.y += top;
+        row
+    }));
     ui.hits.extend(hits.into_iter().map(|mut h| {
         h.x += x;
         h.y += top;
@@ -1640,6 +1644,13 @@ mod tests {
             let mut ui = Ui::new(&mut canvas, &theme, width, &mut icons, &mut locks, &mut frozen, &empty, &empty, &[]);
             ui.kind = crate::widgets::Kind::Battery;
             draw(&mut ui, &data);
+            // Press the same height on both sides, with the content scrolled.
+            let saver = ui.hits.iter().find(|h| matches!(&h.action, Action::OpenUri(uri) if uri == "ms-settings:batterysaver")).unwrap();
+            let (pad, scroll) = (theme.s(super::super::PAD_DIP), theme.s(20.0));
+            let y = saver.y + saver.h / 2 + pad - scroll;
+            let press = |x| super::super::Press::on_row(&ui.frows, x + pad, y, pad, scroll);
+            assert_eq!(press(width / 4).unwrap().key, "battery.saver");
+            assert_eq!(press(3 * width / 4).is_some(), width_dip == 360.0);
             assert!(ui.hits.iter().any(|h| matches!(h.action, Action::KeepAwake(true))));
             for ac in [true, false] {
                 assert!(ui.hits.iter().any(|h| matches!(h.action, Action::ScreenOff(v, _) if v == ac)));

@@ -78,6 +78,8 @@ pub struct Config {
     pub net_unit: String,
     /// Put upload above download in the network speed widget.
     pub net_upload_first: bool,
+    /// Sample per-process network traffic while the Network card is closed.
+    pub net_background: bool,
     /// Temperature display for CPU, GPU and disks. Sensor readings stay in Celsius.
     pub temp_unit: String,
     /// Physical disks (by model) left out of the widget and the chart.
@@ -147,6 +149,7 @@ impl Default for Config {
             net_disabled: Vec::new(),
             net_unit: "bytes".into(),
             net_upload_first: true,
+            net_background: false,
             temp_unit: "celsius".into(),
             disks_disabled: Vec::new(),
             gpu_disabled: Vec::new(),
@@ -273,6 +276,16 @@ mod tests {
         assert!(cfg.net_upload_first);
         assert_eq!(cfg.update_ms, 2000);
         assert_eq!(cfg.widgets, vec!["net", "disk"]);
+    }
+
+    #[test]
+    fn background_network_sampling_is_opt_in_and_survives_config_round_trip() {
+        assert!(!Config::parse("").unwrap().net_background);
+        for enabled in [true, false] {
+            let cfg = Config::parse(&format!("net_background = {enabled}")).unwrap();
+            let saved = toml::to_string_pretty(&cfg).unwrap();
+            assert_eq!(Config::parse(&saved).unwrap().net_background, enabled);
+        }
     }
 
     #[test]

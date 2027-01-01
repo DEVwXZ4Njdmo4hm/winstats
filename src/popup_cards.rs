@@ -180,6 +180,8 @@ mod style_tests {
             let mut ui = Ui::new(&mut canvas, &theme, 272, &mut icons, &mut locks, &mut frozen, &none, &none, &[]);
             interfaces(&mut ui, &data);
             assert!(matches!(&ui.hits.last().unwrap().action, Action::ToggleNet(alias) if alias == "Ethernet 2"));
+            let toggle = ui.hits.last().unwrap();
+            assert_eq!(ui.y - toggle.y - toggle.h, theme.s(super::super::CARD_GAP_DIP));
             let copies: Vec<_> = ui.hits.iter().filter_map(|hit| match &hit.action {
                 Action::Copy(value) => Some(value.as_str()),
                 _ => None,
@@ -307,7 +309,7 @@ mod style_tests {
                 }
             }
             if kind == Kind::Mem {
-                assert_eq!(ui.frows.iter().any(|r| r.0 == "mem.ecc"), data.mem_ecc.is_some());
+                assert_eq!(ui.frows.iter().any(|r| r.key == "mem.ecc"), data.mem_ecc.is_some());
             }
             let used = ui.y;
             let mut card = Canvas::new();
@@ -543,7 +545,7 @@ mod style_tests {
             let mut ui = Ui::new(&mut c, &theme, w, &mut icons, &mut locks, &mut frozen, &expanded, &flipped, &[]);
             ui.kind = crate::widgets::Kind::Gpu;
             draw_gpu(&mut ui, &d);
-            let shown = |key: &str| ui.frows.iter().any(|row| row.0 == key);
+            let shown = |key: &str| ui.frows.iter().any(|row| row.key == key);
             for key in ["gpu.engine_3d", "gpu.engine_compute", "gpu.engine_copy", "gpu.engine_decode", "gpu.engine_encode", "gpu.mem_temp"] {
                 assert!(shown(key), "{key}");
             }

@@ -332,18 +332,30 @@ pub fn label_width(t: &Theme) -> i32 {
 }
 
 /// Stack the module abbreviation vertically.
-fn draw_label(c: &mut Canvas, x: i32, y: i32, t: &Theme, label: &str) {
+fn draw_label(c: &mut Canvas, x: i32, y: i32, t: &Theme, kind: Kind) {
     if !t.labels {
         return;
     }
-    let f = t.font_fixed(6.5, FW_SEMIBOLD);
+    let label = short_label(kind);
     let slot = t.inner_h as f32 / label.chars().count().max(1) as f32;
+    let rates = matches!(kind, Kind::Disk | Kind::Net);
+    let f = if rates {
+        // Grow DSK/NET with the speed text. Leave room between the three capitals
+        // and keep them inside the existing six-DIP column on taller taskbars.
+        let mut f = t.font(8.0, FW_SEMIBOLD);
+        f.px = f.px.min(t.s(10.0)).min((slot * 1.1).round() as i32).max(1);
+        f
+    } else {
+        t.font_fixed(6.5, FW_SEMIBOLD)
+    };
     for (i, ch) in label.chars().enumerate() {
-        let s = ch.to_string();
-        let (w, h) = c.measure_text(&s, f);
+        let mut buf = [0; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let (w, line_h) = c.measure_text(s, f);
+        let (top, h) = if rates { c.ink_bounds_y(s, f) } else { (0, line_h) };
         let cx = x + (t.s(LABEL_DIP) - w) / 2;
-        let cy = y + (slot * i as f32 + (slot - h as f32) / 2.0).round() as i32;
-        c.draw_text(&s, cx, cy, f, t.caption());
+        let cy = y + (slot * i as f32 + (slot - h as f32) / 2.0).round() as i32 - top;
+        c.draw_text(s, cx, cy, f, t.caption());
     }
 }
 
@@ -352,7 +364,7 @@ fn short_label(k: Kind) -> &'static str {
         Kind::Cpu => "CPU",
         Kind::Gpu => "GPU",
         Kind::Npu => "NPU",
-        Kind::Mem => "RAM",
+        Kind::Mem => "MEM",
         Kind::Disk => "DSK",
         Kind::Net => "NET",
         Kind::Battery => "BAT",
@@ -413,7 +425,7 @@ impl Widget for CpuBars {
     }
 
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
-        draw_label(c, x, y, t, short_label(Kind::Cpu));
+        draw_label(c, x, y, t, Kind::Cpu);
         let x = x + label_width(t);
         let n = m.cpu_cores.len().max(1);
         let (bw, gap, pad) = bar_geometry(t, n);
@@ -444,7 +456,7 @@ impl Widget for CpuBars {
     }
 }
 
-// ---------------------------------------------------------------- line chart (CPU / GPU / RAM)
+// ---------------------------------------------------------------- line chart (CPU / GPU / MEM)
 
 pub struct Line(pub Kind);
 
@@ -457,7 +469,7 @@ impl Widget for Line {
     }
 
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
-        draw_label(c, x, y, t, short_label(self.0));
+        draw_label(c, x, y, t, self.0);
         let x = x + label_width(t);
         let w = t.s(t.chart_w);
         c.stroke_round_rect(x, y, w, t.inner_h, t.stroke());
@@ -624,6 +636,71 @@ mod speed_order_tests {
     }
 
     #[test]
+    fn speed_labels_and_marker_gaps_fit_the_measured_width() {
+        let mut c = Canvas::new();
+        let mut t = theme(ColorMode::Accent);
+        let m = MetricsData { net_rx: 16384., net_tx: 5120., disk_read: 147456., disk_write: 16_672_358., ..Default::default() };
+        for dpi in [96, 120, 144, 168, 192, 240, 288] {
+            t.scale = dpi as f32 / 96.0;
+            t.inner_h = (t.s(48.0) as f32 * 0.55).round() as i32;
+            for size in [0.85, 1.0, 1.3, 1.35] {
+                t.font_scale = size;
+                for kind in [Kind::Disk, Kind::Net] {
+                    let widget = Speed(kind);
+                    let w = widget.width(&mut c, &t, &m);
+                    c.resize(w + 4, t.inner_h + 8);
+                    c.clear();
+                    widget.draw(&mut c, 2, 4, &t, &m);
+                    let col = t.s(LABEL_DIP);
+                    let label = c.copy_region(2, 0, col, c.h);
+                    let mut bands = 0;
+                    let mut previous = false;
+                    for row in label.chunks_exact(col as usize) {
+                        let ink = row.iter().any(|&p| p != 0);
+                        if ink && !previous { bands += 1; }
+                        previous = ink;
+                    }
+                    assert_eq!(bands, 3, "{kind:?} at {dpi} DPI, font scale {size}");
+                    let marker = Speed::marker_width(&mut c, t.font(8.5, FW_NORMAL), &pair_now(kind, &m, &t));
+                    let gap = t.s(if kind == Kind::Disk { 4.0 } else { 2.0 });
+                    for start in [2 + col, 2 + col + gap + marker] {
+                        assert!(c.copy_region(start, 0, gap, c.h).iter().all(|&p| p == 0));
+                    }
+                    assert!(c.copy_region(2 + w, 0, 2, c.h).iter().all(|&p| p == 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "renders the taskbar strip at 125 percent DPI and font_scale 1.35"]
+    fn taskbar_rate_preview() {
+        let mut m = MetricsData {
+            cpu_total: 0.17, net_rx: 16.0 * 1024., net_tx: 5.0 * 1024.,
+            disk_read: 144.0 * 1024., disk_write: 15.9 * 1048576., ..Default::default()
+        };
+        m.mem.pct = 0.61;
+        let mut t = theme(ColorMode::Accent);
+        t.scale = 1.25;
+        t.font_scale = 1.35;
+        t.dim = WHITE.alpha(f32::from(t.style.dim_alpha(false)) / 255.);
+        let h = t.s(48.0);
+        t.inner_h = (h as f32 * 0.55).round() as i32;
+        let mut c = Canvas::new();
+        let widgets: [&dyn Widget; 4] = [&Mini(Kind::Cpu), &Mini(Kind::Mem), &Speed(Kind::Disk), &Speed(Kind::Net)];
+        let mut x = t.s(8.0);
+        let widths = widgets.map(|w| w.width(&mut c, &t, &m));
+        c.resize(x * 2 + widths.iter().sum::<i32>() + 3 * t.s(6.0), h);
+        for (widget, width) in widgets.into_iter().zip(widths) {
+            widget.draw(&mut c, x, (h - t.inner_h) / 2, &t, &m);
+            x += width + t.s(6.0);
+        }
+        let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/previews");
+        std::fs::create_dir_all(&out).unwrap();
+        c.save_bmp(&out.join("taskbar_rates.bmp"), Color::rgb(56, 55, 42)).unwrap();
+    }
+
+    #[test]
     fn markers_stay_visible_at_idle_without_module_labels() {
         let mut c = Canvas::new();
         let mut t = theme(ColorMode::Mono);
@@ -684,6 +761,13 @@ mod speed_order_tests {
 }
 
 impl Speed {
+    /// Keep the same gap on both sides of the marker, including during measurement.
+    fn offsets(&self, t: &Theme, marker_w: i32) -> (i32, i32) {
+        let gap = t.s(if self.0 == Kind::Disk { 4.0 } else { 2.0 });
+        let marker = if t.labels { t.s(LABEL_DIP) + gap } else { 0 };
+        (marker, marker + marker_w + gap)
+    }
+
     fn marker_width(c: &mut Canvas, f: FontSpec, rows: &[SpeedRow; 2]) -> i32 {
         c.measure_text(rows[0].2, f).0.max(c.measure_text(rows[1].2, f).0)
     }
@@ -706,25 +790,25 @@ impl Widget for Speed {
         };
         let rows = pair_now(self.0, m, t);
         let cur = rows.iter().map(|(v, _, _)| c.measure_text(&self.format_rate(*v, t), f).0).max().unwrap_or(0);
-        label_width(t) + Self::marker_width(c, f, &rows) + t.s(2.0) + reserve.max(cur)
+        let (_, text_x) = self.offsets(t, Self::marker_width(c, f, &rows));
+        text_x + reserve.max(cur)
     }
 
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
-        draw_label(c, x, y, t, short_label(self.0));
-        let x = x + label_width(t);
+        draw_label(c, x, y, t, self.0);
         let f = t.font(8.5, FW_NORMAL);
         let rows = pair_now(self.0, m, t);
         let row_h = t.inner_h as f32 / 2.0;
         let marker_w = Self::marker_width(c, f, &rows);
-        let text_x = x + marker_w + t.s(2.0);
+        let (marker_x, text_x) = self.offsets(t, marker_w);
         for (i, (v, col, marker)) in rows.into_iter().enumerate() {
             let cy = y as f32 + row_h * i as f32 + row_h / 2.0;
             let top = |h: i32| (cy - h as f32 / 2.0).round() as i32;
             let (mw, mh) = c.measure_text(marker, f);
-            c.draw_text(marker, x + (marker_w - mw) / 2, top(mh), f, if v > 1024.0 { col } else { t.dim });
+            c.draw_text(marker, x + marker_x + (marker_w - mw) / 2, top(mh), f, if v > 1024.0 { col } else { t.dim });
             let s = self.format_rate(v, t);
             let (_, th) = c.measure_text(&s, f);
-            c.draw_text(&s, text_x, top(th), f, t.text);
+            c.draw_text(&s, x + text_x, top(th), f, t.text);
         }
     }
 }
@@ -751,7 +835,7 @@ impl Widget for MemText {
     }
 
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
-        draw_label(c, x, y, t, "RAM");
+        draw_label(c, x, y, t, Kind::Mem);
         let x = x + label_width(t);
         let f = t.font(9.5, FW_SEMIBOLD);
         let w = self.width(c, t, m) - label_width(t);
@@ -778,7 +862,7 @@ impl Widget for DualChart {
     }
 
     fn draw(&self, c: &mut Canvas, x: i32, y: i32, t: &Theme, m: &MetricsData) {
-        draw_label(c, x, y, t, short_label(self.0));
+        draw_label(c, x, y, t, self.0);
         let x = x + label_width(t);
         let w = t.s(t.chart_w);
         c.stroke_round_rect(x, y, w, t.inner_h, t.stroke());

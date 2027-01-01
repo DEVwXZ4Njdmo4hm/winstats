@@ -1,4 +1,4 @@
-//! Per-process CPU and memory through NtQuerySystemInformation(SystemProcessInformation).
+//! Per-process CPU, memory and disk activity through NtQuerySystemInformation(SystemProcessInformation).
 //! Only sampled while the popup is open.
 
 use std::collections::HashMap;
@@ -15,13 +15,22 @@ struct UnicodeString {
 }
 
 impl UnicodeString {
+    fn offset(&self, record: &[u8]) -> Option<usize> {
+        if self.length > self.maximum_length || !self.length.is_multiple_of(2) || !self.buffer.is_aligned() {
+            return None;
+        }
+        let start = self.buffer.addr().checked_sub(record.as_ptr().addr())?;
+        record.get(start..)?.get(..usize::from(self.length))?;
+        Some(start)
+    }
+
     /// Process names point into the returned snapshot. Read only a complete,
     /// aligned UTF-16 string within it, never dereference the embedded pointer.
     fn decode(&self, snapshot: &[u8]) -> Option<String> {
-        if self.length == 0 || self.length > self.maximum_length {
+        if self.length == 0 {
             return None;
         }
-        let start = self.buffer.addr().checked_sub(snapshot.as_ptr().addr())?;
+        let start = self.offset(snapshot)?;
         let bytes = snapshot.get(start..)?.get(..usize::from(self.length))?;
         // Every pair of initialized bytes is a valid u16.
         let (prefix, name, suffix) = unsafe { bytes.align_to::<u16>() };
@@ -68,6 +77,47 @@ struct SystemProcessInformation {
     other_transfer_count: i64,
 }
 
+// On native x64 the optional SYSTEM_PROCESS_INFORMATION_EXTENSION follows
+// the fixed header and its array of SYSTEM_THREAD_INFORMATION records.
+const _: () = assert!(size_of::<SystemProcessInformation>() == 256);
+const THREAD_BYTES: usize = 80;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DiskCounters {
+    read: u64,
+    written: u64,
+}
+
+impl DiskCounters {
+    fn delta(self, previous: Self) -> Option<u64> {
+        let read = self.read.checked_sub(previous.read)?;
+        let written = self.written.checked_sub(previous.written)?;
+        read.checked_add(written)
+    }
+}
+
+impl SystemProcessInformation {
+    /// The extension starts with PROCESS_DISK_COUNTERS (two byte counts and
+    /// three operation counts). Never treat a name or the next PID as counters.
+    fn disk_counters(&self, record: &[u8]) -> Option<DiskCounters> {
+        let threads = (self.number_of_threads as usize).checked_mul(THREAD_BYTES)?;
+        let start = size_of::<Self>().checked_add(threads)?;
+        let limit = if self.image_name.buffer.is_null() && self.image_name.length == 0 {
+            record.len()
+        } else {
+            self.image_name.offset(record)?
+        };
+        let bytes = record.get(start..limit)?.first_chunk::<40>()?;
+        let (values, _) = bytes.as_chunks::<8>();
+        Some(DiskCounters { read: u64::from_le_bytes(values[0]), written: u64::from_le_bytes(values[1]) })
+    }
+}
+
+struct Previous {
+    cpu_time: i64,
+    disk: Option<DiskCounters>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProcInfo {
     pub pid: u32,
@@ -78,7 +128,7 @@ pub struct ProcInfo {
     pub cpu: f32,
     /// private working set, bytes
     pub mem: u64,
-    /// read + write transfer, bytes/s (all I/O the process does: files, pipes, sockets)
+    /// Disk read + write bytes/s charged to this process across all disks.
     pub io: f64,
     /// Network-only traffic in bytes per second, independent of file and pipe I/O.
     pub net_rx: f64,
@@ -100,8 +150,8 @@ impl ProcInfo {
 pub type ProcessNames = HashMap<u32, (String, bool, i64)>;
 
 pub struct Processes {
-    /// (pid, create time) -> (cpu time, read+write transfer bytes)
-    prev: HashMap<(u32, i64), (i64, i64)>,
+    /// Per-instance baselines, independent of generic I/O (which includes sockets).
+    prev: HashMap<(u32, i64), Previous>,
     prev_at: Option<Instant>,
     buf: Vec<u8>,
     cores: usize,
@@ -144,14 +194,22 @@ fn snapshot_result(status: NTSTATUS, returned: u32, current: usize) -> Snapshot 
 
 /// Each header is followed by thread records and the name. Never walk past the
 /// returned snapshot or interpret a short offset as another process header.
-fn process_headers(mut bytes: &[u8]) -> impl Iterator<Item = SystemProcessInformation> {
+fn process_headers(mut bytes: &[u8]) -> impl Iterator<Item = (SystemProcessInformation, &[u8])> {
     std::iter::from_fn(move || {
         let header = bytes.first_chunk::<{ size_of::<SystemProcessInformation>() }>()?;
         // The byte buffer need not be aligned. All header fields are scalars or raw pointers.
         let row = unsafe { header.as_ptr().cast::<SystemProcessInformation>().read_unaligned() };
         let next = row.next_entry_offset as usize;
-        bytes = if next >= header.len() { bytes.get(next..).unwrap_or_default() } else { &[] };
-        Some(row)
+        let (record, rest) = if next == 0 {
+            (bytes, &[][..])
+        } else if next >= header.len() && next <= bytes.len() && next.is_multiple_of(8) {
+            bytes.split_at(next)
+        } else {
+            // A malformed offset cannot establish a safe extension boundary.
+            (&bytes[..header.len()], &[][..])
+        };
+        bytes = rest;
+        Some((row, record))
     })
 }
 
@@ -210,7 +268,7 @@ impl Processes {
         // Keep cached owners while their exact process lives, including quiet
         // intervals. Only open a new process handle if it has traffic.
         let mut owners = HashMap::with_capacity(self.owners.len());
-        for p in process_headers(snapshot) {
+        for (p, record) in process_headers(snapshot) {
             let pid = p.unique_process_id as u32;
             let key = (pid, p.create_time);
             if let Some(&system) = self.owners.get(&key) {
@@ -220,7 +278,7 @@ impl Processes {
             if p.create_time <= 0 || p.create_time > c.first {
                 continue;
             }
-            let name = p.image_name.decode(snapshot).unwrap_or_else(|| format!("PID {pid}"));
+            let name = p.image_name.decode(record).unwrap_or_else(|| format!("PID {pid}"));
             let system = *owners.entry(key).or_insert_with(|| is_system(pid, p.session_id, &self.my_sid));
             rows.push(ProcInfo {
                 pid, name, create_time: p.create_time, system,
@@ -232,28 +290,33 @@ impl Processes {
         Some(rows)
     }
 
-    pub fn update(&mut self) {
-        let Some(snapshot_len) = self.query() else { return };
+    /// Only a new snapshot can identify the processes in this tick's GPU counters.
+    pub fn update(&mut self) -> bool {
+        let len = self.query();
+        self.apply_snapshot(len)
+    }
+
+    fn apply_snapshot(&mut self, len: Option<usize>) -> bool {
+        let Some(snapshot) = len.and_then(|n| self.buf.get(..n)) else { return false };
         let now = Instant::now();
         let dt = self.prev_at.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(0.0);
-        let mut cur: HashMap<(u32, i64), (i64, i64)> = HashMap::new();
+        let mut cur = HashMap::with_capacity(self.prev.len());
         let mut all: Vec<ProcInfo> = Vec::new();
-        let snapshot = &self.buf[..snapshot_len];
-        for p in process_headers(snapshot) {
+        for (p, record) in process_headers(snapshot) {
             let pid = p.unique_process_id as u32;
-            let t = p.kernel_time + p.user_time;
-            let xfer = p.read_transfer_count.saturating_add(p.write_transfer_count);
+            let cpu_time = p.kernel_time.saturating_add(p.user_time);
+            let disk = p.disk_counters(record);
             let key = (pid, p.create_time);
             let (cpu, io) = match (self.prev.get(&key), dt > 0.0) {
-                (Some((pt, px)), true) => (
-                    ((t - pt) as f64 / 1e7 / dt / self.cores as f64).clamp(0.0, 1.0) as f32,
-                    ((xfer - px).max(0) as f64 / dt),
+                (Some(prev), true) => (
+                    (cpu_time.saturating_sub(prev.cpu_time) as f64 / 1e7 / dt / self.cores as f64).clamp(0.0, 1.0) as f32,
+                    disk.and_then(|now| now.delta(prev.disk?)).unwrap_or_default() as f64 / dt,
                 ),
                 _ => (0.0, 0.0),
             };
-            cur.insert(key, (t, xfer));
+            cur.insert(key, Previous { cpu_time, disk });
             if pid != 0 {
-                let name = p.image_name.decode(snapshot).unwrap_or_else(|| "System".to_owned());
+                let name = p.image_name.decode(record).unwrap_or_else(|| "System".to_owned());
                 let system = match self.owners.get(&key) {
                     Some(v) => *v,
                     None => {
@@ -293,6 +356,7 @@ impl Processes {
         self.top_mem = v.iter().take(n).cloned().collect();
         v.sort_by(|a, b| b.io.partial_cmp(&a.io).unwrap_or(std::cmp::Ordering::Equal));
         self.top_io = v.iter().filter(|p| p.io > 0.0).take(n).cloned().collect();
+        true
     }
 }
 
@@ -474,7 +538,7 @@ fn is_system(pid: u32, session: u32, mine: &[u8]) -> bool {
 }
 
 /// Verify that the handle still refers to the instance shown in the pinned row.
-fn same_instance(process: windows::Win32::Foundation::HANDLE, create_time: i64) -> bool {
+pub(crate) fn same_instance(process: windows::Win32::Foundation::HANDLE, create_time: i64) -> bool {
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::Threading::GetProcessTimes;
     let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
@@ -485,18 +549,26 @@ fn same_instance(process: windows::Win32::Foundation::HANDLE, create_time: i64) 
     create_time == ticks
 }
 
-/// Keep the same handle from the creation-time check through termination.
-pub fn kill(pid: u32, create_time: i64) -> bool {
+fn termination_handle(pid: u32, create_time: i64) -> Option<windows::core::Owned<windows::Win32::Foundation::HANDLE>> {
     use windows::core::Owned;
-    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE};
     if pid == 0 || create_time <= 0 {
-        return false;
+        return None;
     }
     unsafe {
-        let Ok(h) = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
-        let h = Owned::new(h);
-        same_instance(*h, create_time) && TerminateProcess(*h, 1).is_ok()
+        let h = Owned::new(OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?);
+        same_instance(*h, create_time).then_some(h)
     }
+}
+
+pub(crate) fn can_kill(pid: u32, create_time: i64) -> bool {
+    termination_handle(pid, create_time).is_some()
+}
+
+/// Recheck the instance on click and keep that same handle through termination.
+pub fn kill(pid: u32, create_time: i64) -> bool {
+    use windows::Win32::System::Threading::TerminateProcess;
+    termination_handle(pid, create_time).is_some_and(|h| unsafe { TerminateProcess(*h, 1).is_ok() })
 }
 
 #[cfg(test)]
@@ -504,13 +576,110 @@ mod tests {
     use super::*;
 
     #[test]
+    fn disk_counters_must_fit_after_threads_and_before_the_name() {
+        const START: usize = size_of::<SystemProcessInformation>() + THREAD_BYTES;
+        const END: usize = START + 40;
+        let mut bytes = vec![0u8; END + 8];
+        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[START..START + 8].copy_from_slice(&10u64.to_le_bytes());
+        bytes[START + 8..START + 16].copy_from_slice(&20u64.to_le_bytes());
+        let (mut row, record) = process_headers(&bytes).next().unwrap();
+        let counters = Some(DiskCounters { read: 10, written: 20 });
+        assert_eq!(row.disk_counters(&record[..END]), counters);
+        assert_eq!(row.disk_counters(&record[..END - 1]), None);
+        row.image_name = UnicodeString { length: 2, maximum_length: 2, buffer: bytes[END..].as_ptr().cast() };
+        assert_eq!(row.disk_counters(record), counters);
+        row.image_name.buffer = bytes[END - 2..].as_ptr().cast();
+        assert_eq!(row.disk_counters(record), None);
+        row.image_name.buffer = bytes[END + 8..].as_ptr().cast();
+        assert_eq!(row.disk_counters(record), None);
+        row.image_name.buffer = bytes[END..].as_ptr().cast();
+        row.number_of_threads = u32::MAX;
+        assert_eq!(row.disk_counters(record), None);
+        // A short extension must not borrow the remaining bytes from the next row.
+        bytes[..4].copy_from_slice(&((END - 8) as u32).to_le_bytes());
+        bytes.resize(END - 8 + size_of::<SystemProcessInformation>(), 0);
+        let (row, record) = process_headers(&bytes).next().unwrap();
+        assert_eq!(row.disk_counters(record), None);
+    }
+
+    #[test]
+    fn disk_deltas_reject_resets_and_overflow() {
+        let prev = DiskCounters { read: 4, written: 8 };
+        assert_eq!(DiskCounters { read: 6, written: 9 }.delta(prev), Some(3));
+        assert_eq!(DiskCounters { read: 3, written: 20 }.delta(prev), None);
+        assert_eq!(DiskCounters { read: 18, written: 7 }.delta(prev), None);
+        assert_eq!(DiskCounters { read: u64::MAX, written: u64::MAX }.delta(prev), None);
+    }
+
+    #[test]
+    fn disk_rankings_never_mix_generic_io_missing_samples_or_reused_pids() {
+        let mut procs = Processes::new(1, 5);
+        let header = size_of::<SystemProcessInformation>();
+        let created = std::mem::offset_of!(SystemProcessInformation, create_time);
+        let generic = std::mem::offset_of!(SystemProcessInformation, read_transfer_count);
+        procs.buf[std::mem::offset_of!(SystemProcessInformation, unique_process_id)] = 4;
+        let mut sample = |instance: u8, general: u8, disk: Option<u8>| {
+            procs.buf[created] = instance;
+            procs.buf[generic] = general;
+            procs.buf[header] = disk.unwrap_or(0);
+            procs.prev_at = Some(Instant::now() - std::time::Duration::from_secs(1));
+            assert!(procs.apply_snapshot(Some(if disk.is_some() { header + 40 } else { header })));
+            procs.top_io.len()
+        };
+        assert_eq!(sample(1, 1, Some(10)), 0);
+        assert_eq!(sample(1, 200, Some(10)), 0);
+        assert_eq!(sample(1, 200, Some(25)), 1);
+        assert_eq!(sample(1, 250, None), 0);
+        assert_eq!(sample(1, 255, Some(30)), 0);
+        assert_eq!(sample(2, 255, Some(90)), 0);
+    }
+
+    #[test]
+    #[ignore = "read-only check of the native process disk counters on this Windows build"]
+    fn installed_process_disk_counters() {
+        let mut procs = Processes::new(1, 5);
+        assert!(procs.update());
+        let total = procs.prev.len();
+        let counters = procs.prev.values().filter_map(|row| row.disk);
+        let available = counters.clone().count();
+        let nonzero = counters.filter(|v| v.read != 0 || v.written != 0).count();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(procs.update());
+        println!("Disk counters: {available}/{total} readable, {nonzero} nonzero, {} ranked", procs.top_io.len());
+        assert!(nonzero > 0, "could not confirm disk accounting");
+        assert!(procs.top_io.iter().all(|row| row.io.is_finite() && row.io > 0.0));
+    }
+
+    #[test]
+    fn failed_refresh_does_not_publish_cached_identities_as_fresh() {
+        let mut procs = Processes::new(1, 5);
+        let len = size_of::<SystemProcessInformation>();
+        let pid = std::mem::offset_of!(SystemProcessInformation, unique_process_id);
+        let created = std::mem::offset_of!(SystemProcessInformation, create_time);
+        // A session-zero row is classified without querying any process handles.
+        procs.buf[pid] = 4;
+        procs.buf[created] = 1;
+        assert!(procs.apply_snapshot(Some(len)));
+        let first = Arc::clone(&procs.names);
+        let baseline = procs.prev_at;
+        procs.buf[created] = 2;
+        assert!(!procs.apply_snapshot(None));
+        assert!(Arc::ptr_eq(&first, &procs.names));
+        assert_eq!(procs.prev_at, baseline);
+        assert!(procs.apply_snapshot(Some(len)));
+        assert_eq!(first[&4].2, 1);
+        assert_eq!(procs.names[&4].2, 2);
+    }
+
+    #[test]
     fn process_identity_requires_the_exact_creation_time() {
         use windows::Win32::System::Threading::GetCurrentProcess;
         let mut procs = Processes::new(1, 5);
         let len = procs.query().expect("process snapshot");
         let snapshot = &procs.buf[..len];
-        let own = process_headers(snapshot).find(|p| p.unique_process_id == std::process::id() as usize).unwrap();
-        assert!(own.image_name.decode(snapshot).is_some_and(|s| !s.is_empty()));
+        let (own, record) = process_headers(snapshot).find(|(p, _)| p.unique_process_id == std::process::id() as usize).unwrap();
+        assert!(own.image_name.decode(record).is_some_and(|s| !s.is_empty()));
         let handle = unsafe { GetCurrentProcess() };
         assert!(same_instance(handle, own.create_time));
         assert!(!same_instance(handle, own.create_time + 1));
