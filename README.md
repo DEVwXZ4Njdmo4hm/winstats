@@ -6,3 +6,10 @@ It also incorporates the Windows desktop changes from upstream PRs [#24](https:/
 This version runs only on Windows x64. I removed remote monitoring and update checks, changed the taskbar fonts, and added labels for network and disk activity. ↑ and ↓ show upload and download speeds, while R and W show disk read and write speeds.
 
 Originally written by Oleksandr Zhabotynskyi. Modified by Capri XXI. Licensed under the [MIT License](LICENSE).
+
+## Requirements
+
+Install both fonts in Windows before running this fork. The executable does not include them.
+
+- **RobotoMono Nerd Font Regular** is the default font for text and numbers.
+- **HarmonyOS Sans SC Regular** is used for Han characters, Bopomofo, CJK punctuation, full-width characters, and symbols.
