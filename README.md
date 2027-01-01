@@ -5,7 +5,7 @@ It also incorporates the Windows desktop changes from upstream PRs [#24](https:/
 
 This version runs only on Windows 10/11 x64. I removed remote monitoring and update checks, changed the taskbar fonts, and added labels for network and disk activity. ↑ and ↓ show upload and download speeds, while R and W show disk read and write speeds.
 
-The interface supports only **English** (default) and **Simplified Chinese**. Right-click a widget and select **Language** to switch between them.
+The interface supports only **English** (default) and **Simplified Chinese**.
 
 Originally written by Oleksandr Zhabotynskyi. Modified by Capri XXI. Licensed under the [MIT License](LICENSE).
 

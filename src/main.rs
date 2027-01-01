@@ -1705,14 +1705,14 @@ unsafe fn build_menu(st: &MenuState) -> Option<HMENU> {
         menu_item(anim, MENU_ANIM_ON, &t("menu.anim_on"), mode == "on");
         menu_item(anim, MENU_ANIM_OFF, &t("menu.anim_off"), mode == "off");
         menu_submenu(settings, anim, &t("menu.animations"));
-        menu_submenu(menu, settings, &t("menu.settings"));
 
         let lang = CreatePopupMenu().ok()?;
         let selected = i18n::language_index(&cfg.language);
         for (i, (_, name, _)) in i18n::LOCALES.iter().enumerate() {
             menu_item(lang, MENU_LANG_BASE + i, name, i == selected);
         }
-        menu_submenu(menu, lang, &t("menu.language"));
+        menu_submenu(settings, lang, &t("menu.language"));
+        menu_submenu(menu, settings, &t("menu.settings"));
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         menu_item(menu, MENU_AUTOSTART, &t("menu.start_with_windows"), util::autostart_enabled());
@@ -1833,10 +1833,15 @@ fn local_context_menu() {
         collect(menu, &mut titles);
         let order = unsafe { GetMenuState(menu, MENU_NET_UPLOAD_FIRST as u32, MF_BYCOMMAND) };
         let taskmgr = unsafe { GetMenuState(menu, MENU_TASKMGR as u32, MF_BYCOMMAND) };
-        let settings = (0..unsafe { GetMenuItemCount(Some(menu)) })
-            .find(|&i| title_at(menu, i) == t("menu.settings")).unwrap();
-        assert_eq!(title_at(menu, settings + 1), t("menu.language"));
-        let language = unsafe { GetSubMenu(menu, settings + 1) };
+        let mut root = 0..unsafe { GetMenuItemCount(Some(menu)) };
+        assert!(!root.clone().any(|i| title_at(menu, i) == t("menu.language")));
+        let pos = root.find(|&i| title_at(menu, i) == t("menu.settings")).unwrap();
+        let settings = unsafe { GetSubMenu(menu, pos) };
+        let last = unsafe { GetMenuItemCount(Some(settings)) } - 1;
+        assert!(last >= 1);
+        assert_eq!(title_at(settings, last - 1), t("menu.animations"));
+        assert_eq!(title_at(settings, last), t("menu.language"));
+        let language = unsafe { GetSubMenu(settings, last) };
         assert_eq!(unsafe { GetMenuItemCount(Some(language)) }, 2);
         for (i, label) in ["English", "简体中文"].into_iter().enumerate() {
             assert_eq!(title_at(language, i as i32), label);
