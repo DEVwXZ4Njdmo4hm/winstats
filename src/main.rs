@@ -1457,7 +1457,7 @@ const MENU_NET_UPLOAD_FIRST: usize = 514;
 const MENU_ANIM_AUTO: usize = 515;
 const MENU_ANIM_ON: usize = 516;
 const MENU_ANIM_OFF: usize = 517;
-/// language: MENU_LANG_BASE = system language, then one entry per locale
+/// Language commands follow the order of i18n::LOCALES.
 const MENU_LANG_BASE: usize = 600;
 /// + index in `BatteryView::ALL`: the battery widget's layout
 const MENU_BATTERY_VIEW_BASE: usize = 540;
@@ -1705,15 +1705,14 @@ unsafe fn build_menu(st: &MenuState) -> Option<HMENU> {
         menu_item(anim, MENU_ANIM_ON, &t("menu.anim_on"), mode == "on");
         menu_item(anim, MENU_ANIM_OFF, &t("menu.anim_off"), mode == "off");
         menu_submenu(settings, anim, &t("menu.animations"));
+        menu_submenu(menu, settings, &t("menu.settings"));
 
         let lang = CreatePopupMenu().ok()?;
-        menu_item(lang, MENU_LANG_BASE, &t("menu.lang_system"), cfg.language == "auto");
-        let _ = AppendMenuW(lang, MF_SEPARATOR, 0, PCWSTR::null());
-        for (i, (code, name, _)) in i18n::LOCALES.iter().enumerate() {
-            menu_item(lang, MENU_LANG_BASE + 1 + i, name, cfg.language == *code);
+        let selected = i18n::language_index(&cfg.language);
+        for (i, (_, name, _)) in i18n::LOCALES.iter().enumerate() {
+            menu_item(lang, MENU_LANG_BASE + i, name, i == selected);
         }
-        menu_submenu(settings, lang, &t("menu.language"));
-        menu_submenu(menu, settings, &t("menu.settings"));
+        menu_submenu(menu, lang, &t("menu.language"));
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         menu_item(menu, MENU_AUTOSTART, &t("menu.start_with_windows"), util::autostart_enabled());
@@ -1800,13 +1799,18 @@ fn menu_rebuild() -> Option<HMENU> {
 #[cfg(test)]
 #[test]
 fn local_context_menu() {
+    fn title_at(menu: HMENU, pos: i32) -> String {
+        let mut buf = [0u16; 256];
+        let n = unsafe { GetMenuStringW(menu, pos as u32, Some(&mut buf), MF_BYPOSITION) };
+        String::from_utf16_lossy(&buf[..n as usize])
+    }
+
     fn collect(menu: HMENU, titles: &mut Vec<String>) {
         unsafe {
             for i in 0..GetMenuItemCount(Some(menu)) {
-                let mut buf = [0u16; 256];
-                let n = GetMenuStringW(menu, i as u32, Some(&mut buf), MF_BYPOSITION);
-                if n > 0 {
-                    titles.push(String::from_utf16_lossy(&buf[..n as usize]));
+                let title = title_at(menu, i);
+                if !title.is_empty() {
+                    titles.push(title);
                 }
                 let sub = GetSubMenu(menu, i);
                 if !sub.is_invalid() {
@@ -1821,13 +1825,25 @@ fn local_context_menu() {
         gpu_ok: true, npu_ok: true, battery_ok: true, displays: Vec::new(), dpi: 96,
         vertical: true, light: false, anchor: POINT::default(), align: TPM_LEFTALIGN,
     };
-    for lang in ["zh", "en"] {
+    for (lang, selected) in [("zh", 1), ("en", 0)] {
+        st.cfg.language = lang.into();
         i18n::set_language(lang);
         let menu = unsafe { build_menu(&st).unwrap() };
         let mut titles = Vec::new();
         collect(menu, &mut titles);
         let order = unsafe { GetMenuState(menu, MENU_NET_UPLOAD_FIRST as u32, MF_BYCOMMAND) };
         let taskmgr = unsafe { GetMenuState(menu, MENU_TASKMGR as u32, MF_BYCOMMAND) };
+        let settings = (0..unsafe { GetMenuItemCount(Some(menu)) })
+            .find(|&i| title_at(menu, i) == t("menu.settings")).unwrap();
+        assert_eq!(title_at(menu, settings + 1), t("menu.language"));
+        let language = unsafe { GetSubMenu(menu, settings + 1) };
+        assert_eq!(unsafe { GetMenuItemCount(Some(language)) }, 2);
+        for (i, label) in ["English", "简体中文"].into_iter().enumerate() {
+            assert_eq!(title_at(language, i as i32), label);
+            assert_eq!(unsafe { GetMenuItemID(language, i as i32) }, (MENU_LANG_BASE + i) as u32);
+            let state = unsafe { GetMenuState(language, i as u32, MF_BYPOSITION) };
+            assert_eq!(state & MF_CHECKED.0 != 0, i == selected);
+        }
         unsafe { let _ = DestroyMenu(menu); }
         menu::free_bitmaps();
         assert_ne!(order, u32::MAX);
@@ -2092,8 +2108,8 @@ impl App {
                 self.cfg.group_pe_cores = !self.cfg.group_pe_cores;
                 self.metrics.set_group_pe(self.cfg.group_pe_cores);
             }
-            c if (MENU_LANG_BASE..=MENU_LANG_BASE + i18n::LOCALES.len()).contains(&c) => {
-                self.cfg.language = if c == MENU_LANG_BASE { "auto".to_string() } else { i18n::LOCALES[c - MENU_LANG_BASE - 1].0.to_string() };
+            c if (MENU_LANG_BASE..MENU_LANG_BASE + i18n::LOCALES.len()).contains(&c) => {
+                i18n::LOCALES[c - MENU_LANG_BASE].0.clone_into(&mut self.cfg.language);
                 i18n::set_language(&self.cfg.language);
             }
             c if (MENU_TOP_BASE..MENU_TOP_BASE + TOP_COUNTS.len()).contains(&c) => {

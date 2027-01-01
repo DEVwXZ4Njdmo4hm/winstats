@@ -63,7 +63,7 @@ mod style_tests {
         use std::sync::Arc;
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("previews");
         std::fs::create_dir_all(&out).unwrap();
-        crate::i18n::set_language("de");
+        crate::i18n::set_language("en");
         let mut m = crate::metrics::Metrics::new(8, &[], &[]);
         m.begin_details();
         for _ in 0..3 {
@@ -160,7 +160,7 @@ mod style_tests {
         use crate::widgets::{ColorMode, Theme};
         let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("previews");
         std::fs::create_dir_all(&out).unwrap();
-        crate::i18n::set_language("ru");
+        crate::i18n::set_language("zh");
         let mut d = crate::metrics::MetricsData::default();
         d.npu_available = true;
         d.top_n = 8;

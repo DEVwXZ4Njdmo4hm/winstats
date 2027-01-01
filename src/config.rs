@@ -70,7 +70,7 @@ pub struct Config {
     /// Vertical taskbar: chart widgets (e.g. "cpu_line") drawn across
     /// the full width of the taskbar, which shows a longer history.
     pub stretched: Vec<String>,
-    /// UI language: "auto" (Windows UI language) or a locale code such as "en", "de", "zh-Hant".
+    /// UI language: "en" (English) or "zh" (Simplified Chinese).
     pub language: String,
     /// Network interfaces (by alias, e.g. "Wi-Fi") left out of the widget and the chart.
     pub net_disabled: Vec<String>,
@@ -143,7 +143,7 @@ impl Default for Config {
             popup_rows: Vec::new(),
             popup_order: Vec::new(),
             stretched: Vec::new(),
-            language: "auto".into(),
+            language: "en".into(),
             net_disabled: Vec::new(),
             net_unit: "bytes".into(),
             net_upload_first: true,
@@ -248,6 +248,16 @@ mod tests {
         let saved = toml::to_string_pretty(&cfg).unwrap();
         assert!(!saved.contains("node") && !saved.contains("share") && !saved.contains("future"));
         assert_eq!(Config::parse(&saved).unwrap().widgets, cfg.widgets);
+    }
+
+    #[test]
+    fn language_defaults_to_english_and_preserves_explicit_choices() {
+        assert_eq!(Config::parse("").unwrap().language, "en");
+        for code in ["en", "zh"] {
+            let cfg = Config::parse(&format!("language = '{code}'")).unwrap();
+            let saved = toml::to_string_pretty(&cfg).unwrap();
+            assert_eq!(Config::parse(&saved).unwrap().language, code);
+        }
     }
 
     #[test]

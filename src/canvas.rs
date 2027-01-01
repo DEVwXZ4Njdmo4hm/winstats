@@ -79,8 +79,8 @@ pub struct FontSpec {
 }
 
 pub const FW_NORMAL: i32 = 400;
-// Keep the existing emphasis roles, but use Regular for both in this build.
-pub const FW_SEMIBOLD: i32 = FW_NORMAL;
+pub const FW_SEMIBOLD: i32 = 600;
+const FW_BOLD: i32 = 700;
 /// Not a weight: Windows' symbol font (Segoe Fluent Icons) instead of the UI font.
 pub const FW_ICON: i32 = 1;
 
@@ -880,6 +880,7 @@ impl Drop for Dib {
 }
 
 const LATIN: &str = "RobotoMono Nerd Font";
+const LATIN_SEMIBOLD: &str = "RobotoMono Nerd Font SmBd";
 const CHINESE: &str = "HarmonyOS Sans SC";
 const SYMBOLS: &str = "Segoe UI Symbol";
 
@@ -896,21 +897,57 @@ fn text_face(ch: char) -> &'static str {
     }
 }
 
-/// Each canvas owns its GDI fonts.
-#[derive(Default)]
-struct Fonts(HashMap<(i32, &'static str), HFONT>);
+/// The physical face and weight used for both measuring and painting one run.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FontKey {
+    face: &'static str,
+    px: i32,
+    weight: i32,
+}
 
-impl Fonts {
-    fn get(&mut self, px: i32, face: &'static str) -> HFONT {
-        *self.0.entry((px, face)).or_insert_with(|| unsafe {
-            let name = wide(face);
+impl FontKey {
+    fn resolve(hdc: HDC, face: &'static str, spec: FontSpec) -> Self {
+        let (face, weight) = match (face, spec.weight) {
+            // GDI exposes the Nerd Font's SemiBold as a separate family. Requesting
+            // 600 on the regular family can synthesize bold and change the advances.
+            (LATIN, FW_SEMIBOLD) => {
+                static EMPHASIS: std::sync::OnceLock<(&str, i32)> = std::sync::OnceLock::new();
+                *EMPHASIS.get_or_init(|| {
+                    if face_available(hdc, LATIN_SEMIBOLD, FW_SEMIBOLD) {
+                        (LATIN_SEMIBOLD, FW_SEMIBOLD)
+                    } else {
+                        (LATIN, FW_BOLD)
+                    }
+                })
+            }
+            // HarmonyOS Sans SC has a native Bold but no SemiBold.
+            (CHINESE, FW_SEMIBOLD) => (CHINESE, FW_BOLD),
+            (SYMBOLS, _) | (_, FW_ICON) => (face, FW_NORMAL),
+            _ => (face, spec.weight),
+        };
+        Self { face, px: spec.px, weight }
+    }
+
+    fn create(self) -> HFONT {
+        let name = wide(self.face);
+        unsafe {
             CreateFontW(
-                -px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+                -self.px, 0, 0, 0, self.weight, 0, 0, 0, DEFAULT_CHARSET,
                 OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                 (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
                 pcwstr(&name),
             )
-        })
+        }
+    }
+}
+
+/// Each canvas owns its GDI fonts.
+#[derive(Default)]
+struct Fonts(HashMap<FontKey, HFONT>);
+
+impl Fonts {
+    fn get(&mut self, key: FontKey) -> HFONT {
+        *self.0.entry(key).or_insert_with(|| key.create())
     }
 }
 
@@ -922,20 +959,29 @@ impl Drop for Fonts {
     }
 }
 
-/// Windows' symbol font: Segoe Fluent Icons (Windows 11), else Segoe MDL2 Assets.
-fn icon_face(hdc: HDC) -> &'static str {
-    static FACE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
-    FACE.get_or_init(|| unsafe {
-        const FLUENT: &str = "Segoe Fluent Icons";
-        let face = wide(FLUENT);
-        let f = CreateFontW(-12, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32, pcwstr(&face));
+/// CreateFontW can silently substitute an unrelated family for a missing face.
+fn face_available(hdc: HDC, face: &'static str, weight: i32) -> bool {
+    let f = FontKey { face, px: 12, weight }.create();
+    if f.is_invalid() {
+        return false;
+    }
+    unsafe {
         let old = SelectObject(hdc, f.into());
         let mut got = [0u16; 64];
         let n = GetTextFaceW(hdc, Some(&mut got)) as usize;
         SelectObject(hdc, old);
         let _ = DeleteObject(f.into());
-        let picked = String::from_utf16_lossy(&got[..n.saturating_sub(1).min(got.len())]);
-        if picked.eq_ignore_ascii_case(FLUENT) {
+        let picked = String::from_utf16_lossy(&got[..n.min(got.len())]);
+        picked.trim_end_matches('\0').eq_ignore_ascii_case(face)
+    }
+}
+
+/// Windows' symbol font: Segoe Fluent Icons (Windows 11), else Segoe MDL2 Assets.
+fn icon_face(hdc: HDC) -> &'static str {
+    static FACE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    FACE.get_or_init(|| {
+        const FLUENT: &str = "Segoe Fluent Icons";
+        if face_available(hdc, FLUENT, FW_NORMAL) {
             FLUENT
         } else {
             "Segoe MDL2 Assets"
@@ -972,7 +1018,7 @@ thread_local! {
 }
 
 struct TextRun {
-    face: &'static str,
+    font: FontKey,
     text: Vec<u16>,
     x: i32,
     ascent: i32,
@@ -1005,7 +1051,7 @@ impl TextRenderer {
     }
 
     /// Measurement and painting use the same runs, including their common baseline.
-    /// Cache face names, since each canvas owns its own font handles.
+    /// Cache font keys, since each canvas owns its own font handles.
     fn layout(&mut self, text: &str, spec: FontSpec) -> Rc<TextLayout> {
         if let Some(layout) = TEXT_CACHE.with_borrow(|cache| cache.get(text, spec)) {
             return layout;
@@ -1028,16 +1074,16 @@ impl TextRenderer {
             };
             let run: Vec<u16> = text[..end].encode_utf16().collect();
             text = &text[end..];
-            let font = self.fonts.get(spec.px, face);
+            let font = FontKey::resolve(self.hdc, face, spec);
             let mut size = SIZE::default();
             let mut metrics = TEXTMETRICW::default();
             unsafe {
-                let old = SelectObject(self.hdc, font.into());
+                let old = SelectObject(self.hdc, self.fonts.get(font).into());
                 let _ = GetTextExtentPoint32W(self.hdc, &run, &mut size);
                 let _ = GetTextMetricsW(self.hdc, &mut metrics);
                 SelectObject(self.hdc, old);
             }
-            layout.runs.push(TextRun { face, text: run, x: layout.w, ascent: metrics.tmAscent });
+            layout.runs.push(TextRun { font, text: run, x: layout.w, ascent: metrics.tmAscent });
             layout.w += size.cx;
             layout.baseline = layout.baseline.max(metrics.tmAscent);
             descent = descent.max(metrics.tmDescent);
@@ -1050,10 +1096,10 @@ impl TextRenderer {
     /// redraws mostly the same labels every second, and GDI rendering is the slow part.
     fn render(&mut self, text: &str, spec: FontSpec) -> Option<Rc<Glyphs>> {
         let layout = self.layout(text, spec);
-        layout.glyphs.get_or_init(|| self.render_uncached(&layout, spec).map(Rc::new)).clone()
+        layout.glyphs.get_or_init(|| self.render_uncached(&layout).map(Rc::new)).clone()
     }
 
-    fn render_uncached(&mut self, layout: &TextLayout, spec: FontSpec) -> Option<Glyphs> {
+    fn render_uncached(&mut self, layout: &TextLayout) -> Option<Glyphs> {
         let (w, h) = (layout.w, layout.h);
         if w <= 0 || h <= 0 {
             return None;
@@ -1064,7 +1110,7 @@ impl TextRenderer {
             SetTextColor(dib.hdc, COLORREF(0x00FF_FFFF));
             SetBkMode(dib.hdc, TRANSPARENT);
             for run in &layout.runs {
-                let old = SelectObject(dib.hdc, self.fonts.get(spec.px, run.face).into());
+                let old = SelectObject(dib.hdc, self.fonts.get(run.font).into());
                 let _ = TextOutW(dib.hdc, run.x, layout.baseline - run.ascent, &run.text);
                 SelectObject(dib.hdc, old);
             }
@@ -1103,6 +1149,9 @@ mod text_tests {
         let g = renderer.render("NET", f).unwrap();
         let cached = renderer.render("NET", f).unwrap();
         assert!(Rc::ptr_eq(&g, &cached));
+        let emphasis = renderer.render("NET", FontSpec { weight: FW_SEMIBOLD, ..f }).unwrap();
+        assert!(!Rc::ptr_eq(&g, &emphasis));
+        assert!(Rc::ptr_eq(&g, &renderer.render("NET", f).unwrap()));
         let larger = renderer.render("NET", FontSpec { px: 18, ..f }).unwrap();
         assert!(!Rc::ptr_eq(&g, &larger));
         let mut cache = TextCache::default();
@@ -1130,7 +1179,7 @@ mod text_tests {
         assert_eq!(layout.runs.len(), parts.len());
         let mut x = 0;
         for (run, (part, face)) in layout.runs.iter().zip(parts) {
-            assert_eq!(run.face, face);
+            assert_eq!(run.font.face, face);
             assert_eq!(run.x, x);
             assert_eq!(String::from_utf16_lossy(&run.text), part);
             x += renderer.layout(part, f).w;
@@ -1141,11 +1190,52 @@ mod text_tests {
     }
 
     #[test]
+    fn emphasis_preserves_mixed_text_runs_and_symbol_weights() {
+        let mut renderer = TextRenderer::new();
+        let spec = FontSpec { px: 16, weight: FW_SEMIBOLD };
+        let layout = renderer.layout("CPU 处理器⚠", spec);
+        assert_eq!(layout.runs.len(), 3);
+        assert!(layout.runs[0].font.weight >= FW_SEMIBOLD);
+        assert_eq!(layout.runs[1].font.weight, FW_BOLD);
+        assert_eq!(layout.runs[2].font.weight, FW_NORMAL);
+        let icon = renderer.layout("\u{e710}", FontSpec { weight: FW_ICON, ..spec });
+        assert_eq!(icon.runs[0].font.weight, FW_NORMAL);
+        let glyphs = renderer.render("CPU 处理器⚠", spec).unwrap();
+        assert_eq!((glyphs.w, glyphs.h), (layout.w, layout.h));
+    }
+
+    #[test]
+    #[ignore = "requires RobotoMono Nerd Font SemiBold and HarmonyOS Sans SC Bold"]
+    fn installed_emphasis_uses_native_weights() {
+        let mut renderer = TextRenderer::new();
+        let body = FontSpec { px: 20, weight: FW_NORMAL };
+        let heading = FontSpec { weight: FW_SEMIBOLD, ..body };
+        for (text, weight) in [("Processor 100%", FW_SEMIBOLD), ("处理器负载", FW_BOLD)] {
+            let regular = renderer.render(text, body).unwrap();
+            let bold = renderer.render(text, heading).unwrap();
+            let ink = |g: &Glyphs| g.cov.iter().map(|&v| u64::from(v)).sum::<u64>();
+            assert!(ink(&bold) > ink(&regular), "{text}");
+            let key = renderer.layout(text, heading).runs[0].font;
+            let mut raw = [0u8; 2];
+            // The font file's OS/2 usWeightClass distinguishes a real weight from GDI synthesis.
+            let read = unsafe {
+                let old = SelectObject(renderer.hdc, renderer.fonts.get(key).into());
+                let n = GetFontData(renderer.hdc, u32::from_le_bytes(*b"OS/2"), 4, Some(raw.as_mut_ptr().cast()), 2);
+                SelectObject(renderer.hdc, old);
+                n
+            };
+            assert_eq!(read, 2);
+            assert_eq!(i32::from(u16::from_be_bytes(raw)), weight, "{}", key.face);
+            println!("{text}: {} {weight}, width {} -> {}, ink {} -> {}", key.face, regular.w, bold.w, ink(&regular), ink(&bold));
+        }
+    }
+
+    #[test]
     #[ignore = "requires the two preferred fonts installed locally"]
     fn installed_regular_faces() {
         let mut renderer = TextRenderer::new();
         for (face, sample) in [(LATIN, "RW123"), (CHINESE, "读写↓↑→"), (SYMBOLS, "✕⚠")] {
-            let font = renderer.fonts.get(12, face);
+            let font = renderer.fonts.get(FontKey { face, px: 12, weight: FW_NORMAL });
             let mut name = [0u16; 64];
             let mut metrics = TEXTMETRICW::default();
             let chars = wide(sample);

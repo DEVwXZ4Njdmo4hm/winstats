@@ -203,7 +203,7 @@ macro_rules! log {
     ($($arg:tt)*) => { $crate::util::log(&format!($($arg)*)) };
 }
 
-/// A unit symbol in the UI language ("GB", "ГБ", "Go"): the `[units]` table of the locale.
+/// A unit from the UI language's `[units]` table, e.g. "RPM" or "转/分".
 pub fn unit(key: &str) -> String {
     let full = format!("units.{key}");
     let v = crate::i18n::t(&full);

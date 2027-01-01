@@ -12,7 +12,7 @@
 - **Telemetry:** `metrics/` polled from a `WM_TIMER` on the UI thread; slow sources use worker
   threads.
 - **Config:** `%APPDATA%\winstats\config.toml` via serde with `#[serde(default)]`, so new
-  fields are backward compatible. 29 locales, a test enforces identical key sets.
+  fields are backward compatible. Tests check that English and Simplified Chinese have matching keys and placeholders.
 - **Licensing:** MIT; no new dependencies.
 
 The existing renderer, backdrop and popup system were extended, not replaced.
@@ -145,7 +145,3 @@ cargo test --release --locked live_probe -- --ignored --nocapture
 cargo test --release --locked battery_previews -- --ignored
 cargo test --release --locked style_previews -- --ignored
 ```
-
-## Not yet done
-
-- Translation of the new `[power]` and `[menu]` strings (most locales carry English for now).
