@@ -6,7 +6,7 @@ rust-version = "1.101"
 description = "System resource widgets embedded in the Windows taskbar"
 license = "MIT"
 repository = "https://github.com/mgvs/winstats"
-authors = ["Oleksandr Zhabotynskyi <alexlp@mgvs.org>"]
+authors = ["Oleksandr Zhabotynskyi <alexlp@mgvs.org>", "Capri XXI <qxwzj@hotmail.com>"]
 build = "build.rs"
 
 [dependencies]

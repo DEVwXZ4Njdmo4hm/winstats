@@ -1,4 +1,4 @@
-//! Physical memory arrays and modules (SMBIOS types 16 and 17) from GetSystemFirmwareTable.
+//! CPU capabilities and physical memory (SMBIOS types 4, 16 and 17) from GetSystemFirmwareTable.
 
 use windows::Win32::System::SystemInformation::{GetSystemFirmwareTable, RSMB};
 
@@ -93,17 +93,63 @@ fn smbios_string(strings: &[u8], index: u8) -> String {
     String::new()
 }
 
-/// Read the module list and firmware-reported system ECC in one pass at startup.
-pub fn memory_info() -> (Vec<MemModule>, Option<bool>) {
+#[derive(Default)]
+pub struct HardwareInfo {
+    pub mem_modules: Vec<MemModule>,
+    pub mem_ecc: Option<bool>,
+    pub smt_supported: Option<bool>,
+}
+
+/// Read CPU and memory records in one pass at startup.
+pub fn hardware_info() -> HardwareInfo {
     let Some(raw) = raw_table() else { return Default::default() };
     // RawSMBIOSData: Used20CallingMethod, MajorVersion, MinorVersion, DmiRevision, Length (u32), table...
     let Some((header, bytes)) = raw.split_first_chunk::<8>() else { return Default::default() };
     let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
-    bytes.get(..len).map(parse_memory).unwrap_or_default()
+    bytes.get(..len).map(parse_hardware).unwrap_or_default()
 }
 
 fn word(record: &[u8], offset: usize) -> u16 {
     u16::from_le_bytes([record[offset], record[offset + 1]])
+}
+
+/// SMBIOS Type 4, DSP0134 §7.5.9. Hardware Thread describes capability,
+/// independent of which threads firmware or the OS currently enables.
+fn smt_support(records: &[&[u8]]) -> Option<bool> {
+    let mut populated = false;
+    let mut unknown = false;
+    for &cpu in records.iter().filter(|r| r[0] == 4) {
+        let Some(status) = cpu.get(0x18) else { unknown = true; continue };
+        if status & 0x40 == 0 { continue; } // empty socket
+        populated = true;
+        // DSP0134 table 26: FFh means 255 on older structures without an
+        // extended count. A partial, zero or reserved extension is unknown.
+        let count = |offset: usize, extended: usize| {
+            match *cpu.get(offset)? {
+                0 => None,
+                0xff if cpu.len() > extended => {
+                    let n = u16::from_le_bytes(cpu.get(extended..extended + 2)?.try_into().ok()?);
+                    (255..u16::MAX).contains(&n).then_some(n)
+                }
+                n => Some(u16::from(n)),
+            }
+        };
+        if let (Some(cores), Some(threads)) = (count(0x23, 0x2a), count(0x25, 0x2e))
+            && threads > cores {
+            return Some(true);
+        }
+        if cpu.len() < 0x28 {
+            unknown = true;
+            continue;
+        }
+        let flags = word(cpu, 0x26);
+        if flags & 0x02 != 0 || flags & 0x03fc == 0 {
+            unknown = true;
+        } else if flags & 0x10 != 0 {
+            return Some(true);
+        }
+    }
+    (populated && !unknown).then_some(false)
 }
 
 /// Type 17 sizes are in KiB or MiB. 7FFFh delegates to the extended size.
@@ -168,18 +214,18 @@ fn system_ecc(records: &[&[u8]]) -> Option<bool> {
     result
 }
 
-fn parse_memory(table: &[u8]) -> (Vec<MemModule>, Option<bool>) {
-    let mut out = Vec::new();
+fn parse_hardware(table: &[u8]) -> HardwareInfo {
+    let mut out = HardwareInfo::default();
     let mut records = Vec::new();
     let mut off = 0usize;
     while off < table.len() {
         if off + 4 > table.len() {
-            return (out, None);
+            return out;
         }
         let stype = table[off];
         let len = table[off + 1] as usize;
         if len < 4 || off + len > table.len() {
-            return (out, None);
+            return out;
         }
         let formatted = &table[off..off + len];
         // strings: NUL-terminated, the area ends with an extra NUL
@@ -188,19 +234,19 @@ fn parse_memory(table: &[u8]) -> (Vec<MemModule>, Option<bool>) {
             end += 1;
         }
         if end + 2 > table.len() {
-            return (out, None);
+            return out;
         }
         let strings = &table[off + len..end + 2];
         if stype == 127 {
             break;
         }
-        if matches!(stype, 16 | 17) {
+        if matches!(stype, 4 | 16 | 17) {
             records.push(formatted);
         }
         if stype == 17 && len >= 0x15 {
             let u16_at = |o| word(formatted, o);
             if let Some(size) = device_size(formatted).filter(|&n| n > 0) {
-                out.push(MemModule {
+                out.mem_modules.push(MemModule {
                     slot: smbios_string(strings, formatted[0x10]),
                     bank: smbios_string(strings, formatted[0x11]),
                     mem_type: type_name(formatted[0x12]),
@@ -214,7 +260,9 @@ fn parse_memory(table: &[u8]) -> (Vec<MemModule>, Option<bool>) {
         }
         off = end + 2;
     }
-    (out, system_ecc(&records))
+    out.mem_ecc = system_ecc(&records);
+    out.smt_supported = smt_support(&records);
+    out
 }
 
 /// Channel id of a module from its locator strings: "Controller0-ChannelB-DIMM0" -> "0B",
@@ -297,6 +345,11 @@ pub fn summary(modules: &[MemModule]) -> Option<String> {
 mod tests {
     use super::*;
 
+    fn parse_memory(table: &[u8]) -> (Vec<MemModule>, Option<bool>) {
+        let info = parse_hardware(table);
+        (info.mem_modules, info.mem_ecc)
+    }
+
     // Both helpers include the double-NUL terminator of the string area.
     fn array(handle: u16, usage: u8, correction: u8, slots: u16) -> Vec<u8> {
         let mut r = vec![0; 0x0F + 2];
@@ -317,6 +370,52 @@ mod tests {
         r[12..14].copy_from_slice(&8192u16.to_le_bytes());
         r[0x12] = 0x22; // DDR5, irrespective of bus ECC
         r
+    }
+
+    #[test]
+    fn smt_support_respects_the_capability_bit_and_ignores_empty_sockets() {
+        let mut cpu = [0u8; 0x32 + 2];
+        cpu[..2].copy_from_slice(&[4, 0x32]);
+        cpu[0x18] = 0x41;
+        cpu[0x23] = 8;
+        cpu[0x25] = 8;
+        cpu[0x26] = 0x0c; // 64-bit, multi-core
+        let mut empty = cpu;
+        empty[0x18] = 0;
+        empty[0x26] |= 0x10;
+        assert_eq!(parse_hardware(&empty).smt_supported, None);
+        assert_eq!(parse_hardware(&[cpu, empty].concat()).smt_supported, Some(false));
+        cpu[0x26] |= 0x10; // SMT supported, one thread currently available per core
+        assert_eq!(parse_hardware(&cpu).smt_supported, Some(true));
+        for flags in [0, 2] {
+            cpu[0x26] = flags;
+            assert_eq!(parse_hardware(&cpu).smt_supported, None);
+        }
+        cpu[0x25] = 12; // hybrid processor
+        assert_eq!(parse_hardware(&cpu).smt_supported, Some(true));
+        cpu[0x23] = 0xff;
+        cpu[0x25] = 0xff;
+        cpu[0x2a..0x2c].copy_from_slice(&256u16.to_le_bytes());
+        cpu[0x2e..0x30].copy_from_slice(&512u16.to_le_bytes());
+        assert_eq!(parse_hardware(&cpu).smt_supported, Some(true));
+        for end in 0..cpu.len() {
+            assert_eq!(parse_hardware(&cpu[..end]).smt_supported, None);
+        }
+    }
+
+    #[test]
+    fn smt_legacy_counts_are_literal_only_when_the_extension_is_absent() {
+        let mut cpu = [0u8; 0x30];
+        cpu[0] = 4;
+        cpu[0x18] = 0x41;
+        cpu[0x23] = 128;
+        cpu[0x25] = 0xff;
+        cpu[0x26] = 2; // capabilities unknown, rely on the counts
+        assert_eq!(smt_support(&[&cpu[..0x28]]), Some(true));
+        assert_eq!(smt_support(&[&cpu[..0x2f]]), None);
+        assert_eq!(smt_support(&[&cpu]), None);
+        cpu[0x2e..].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(smt_support(&[&cpu]), None);
     }
 
     #[test]
@@ -378,7 +477,7 @@ mod tests {
     #[test]
     #[ignore]
     fn installed_memory_ecc() {
-        let (modules, ecc) = memory_info();
-        println!("Installed memory modules: {}, system ECC: {ecc:?}", modules.len());
+        let info = hardware_info();
+        println!("Installed memory modules: {}, system ECC: {:?}", info.mem_modules.len(), info.mem_ecc);
     }
 }

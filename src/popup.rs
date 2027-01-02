@@ -5,6 +5,7 @@ use crate::canvas::{Canvas, Color, FW_NORMAL, FW_SEMIBOLD, FontSpec, RED, YELLOW
 use crate::metrics::MetricsData;
 use crate::metrics::net_process::Status as NetStatus;
 use crate::metrics::processes::ProcInfo;
+use crate::metrics::sysinfo::Smt;
 use std::collections::VecDeque;
 use crate::util::{format_bytes, format_bytes_rate, format_net_rate, pcwstr, unit, wide};
 use crate::i18n::{t, tf};
@@ -2529,6 +2530,14 @@ fn proc_list(ui: &mut Ui, list: &[crate::metrics::processes::ProcInfo], mode: Pr
     ui.processes(list, mode, n);
 }
 
+fn smt_text(state: Smt) -> String {
+    t(match state {
+        Smt::Unsupported => "popup.smt_unsupported",
+        Smt::Disabled => "popup.smt_disabled",
+        Smt::Enabled => "popup.smt_enabled",
+    })
+}
+
 fn draw_cpu(ui: &mut Ui, m: &MetricsData) {
     // the name on the left, the temperature (where known) on the right
     let temp = m.cpu_temp.map(|c| fmt_temp(c, ui.t.temp_f)).unwrap_or_default();
@@ -2602,6 +2611,9 @@ fn draw_cpu(ui: &mut Ui, m: &MetricsData) {
     let c = &m.sys.cpu;
     if let Some(bytes) = c.last_level_cache() {
         ui.frow_x("cpu.cache", false, &t("popup.cache"), &format_bytes(bytes), text, Extra::LabelTip("popup.cache_tip"));
+    }
+    if let Some(state) = c.smt {
+        ui.frow_x("cpu.smt", false, &t("popup.smt"), &smt_text(state), text, Extra::LabelTip("popup.smt_tip"));
     }
     match (c.base_mhz, c.max_mhz) {
         (Some(b), Some(x)) if x > b => {
@@ -3298,6 +3310,49 @@ mod tests {
     }
 
     #[test]
+    fn cpu_smt_uses_localized_states_and_a_label_only_tip_when_visible() {
+        use super::{BODY_DIP, Canvas, FW_NORMAL, Kind, MetricsData, Smt, Ui, draw_kind, smt_text};
+        use std::collections::HashSet;
+        let mut data = MetricsData::default();
+        data.sys.cpu.cache = vec![32 << 20];
+        let theme = crate::widgets::test_theme(crate::widgets::ColorMode::Accent);
+        let mut canvas = Canvas::new();
+        canvas.resize(272, 900);
+        let none = HashSet::new();
+        let open = HashSet::from(["more:cpu".to_owned()]);
+        let pinned = HashSet::from(["cpu.smt".to_owned()]);
+        for (lang, tip_text, values) in [
+            ("en", "Simultaneous Multithreading", ["Unsupported", "Supported, disabled", "Supported, enabled"]),
+            ("zh", "同步多线程 (Simultaneous Multithreading)", ["不支持", "支持，已关闭", "支持，已启用"]),
+        ] {
+            crate::i18n::set_language(lang);
+            assert_eq!(crate::i18n::t("popup.smt"), "SMT");
+            assert_eq!([Smt::Unsupported, Smt::Disabled, Smt::Enabled].map(smt_text), values);
+            for (state, expanded, flipped, visible) in [
+                (Some(Smt::Enabled), &none, &none, false),
+                (Some(Smt::Disabled), &open, &none, true),
+                (Some(Smt::Unsupported), &none, &pinned, true),
+                (None, &open, &none, false),
+            ] {
+                data.sys.cpu.smt = state;
+                let (mut icons, mut locks, mut frozen) = (Default::default(), Vec::new(), None);
+                let mut ui = Ui::new(&mut canvas, &theme, 272, &mut icons, &mut locks, &mut frozen, expanded, flipped, &[]);
+                draw_kind(&mut ui, Kind::Cpu, &data);
+                let row = ui.frows.iter().position(|r| r.key == "cpu.smt");
+                let tip = ui.tips.iter().find(|t| t.text == tip_text);
+                assert_eq!((row.is_some(), tip.is_some()), (visible, visible));
+                if let (Some(row), Some(tip)) = (row, tip) {
+                    if !expanded.is_empty() { assert_eq!(ui.frows[row - 1].key, "cpu.cache"); }
+                    let f = ui.font(BODY_DIP, FW_NORMAL);
+                    assert_eq!((tip.w, tip.h), ui.c.measure_text("SMT", f));
+                    assert!(tip.contains(tip.x, tip.y));
+                    assert!(!tip.contains(tip.x + tip.w, tip.y));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn card_value_uses_spare_space_and_preserves_overflow_tooltips() {
         use super::{Canvas, Ui, FW_NORMAL};
         let mut c = Canvas::new();
@@ -3337,13 +3392,14 @@ mod tests {
     #[test]
     fn card_layout_keeps_history_and_fold_controls_at_both_scales() {
         use super::{Action, Canvas, Kind, MetricsData, Ui, draw_kind};
-        let m = MetricsData {
+        let mut m = MetricsData {
             cpu_history: [0.2, 0.6, 0.1].into(),
             mem_history: [0.3, 0.4, 0.5].into(),
             net_history: [(5.0, 8.0), (12.0, 7.0)].into(),
             disk_history: [(9.0, 3.0), (17.0, 8.0)].into(),
             ..Default::default()
         };
+        m.sys.cpu.smt = Some(super::Smt::Enabled);
         let (mut icons, mut locks, mut frozen) = (Default::default(), Vec::new(), None);
         let none = std::collections::HashSet::new();
         let expanded = ["more:cpu".to_owned(), "more:mem".to_owned()].into();
@@ -3370,6 +3426,7 @@ mod tests {
                 if kind == Kind::Cpu {
                     let row = |key| ui.frows.iter().find(|r| r.key == key).unwrap().y;
                     assert!(row("cpu.system_user") < row("cpu.load"));
+                    assert!(ui.tips.iter().any(|tip| tip.text == crate::i18n::t("popup.smt_tip")));
                 }
             }
         }

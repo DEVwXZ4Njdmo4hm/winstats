@@ -7,8 +7,26 @@ use windows::Win32::System::Power::{CallNtPowerInformation, ProcessorInformation
 use windows::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, GetPhysicallyInstalledSystemMemory, RelationCache, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX};
 use windows::Win32::System::Threading::{IsProcessorFeaturePresent, PROCESSOR_FEATURE_ID};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Smt {
+    Unsupported,
+    Disabled,
+    Enabled,
+}
+
+impl Smt {
+    fn detect(enabled: Option<bool>, supported: Option<bool>) -> Option<Self> {
+        // A live sibling is conclusive even if the firmware reports no capability.
+        match enabled? {
+            true => Some(Self::Enabled),
+            false => supported.map(|yes| if yes { Self::Disabled } else { Self::Unsupported }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct CpuInfo {
+    pub smt: Option<Smt>,
     /// Total bytes for each level reported by Windows, starting at L1.
     pub cache: Vec<u64>,
     /// rated clock, MHz
@@ -27,14 +45,39 @@ impl CpuInfo {
     }
 }
 
-pub fn cpu_info() -> CpuInfo {
-    CpuInfo { cache: caches(), base_mhz: base_clock(), max_mhz: boost_clock(), virtualization: virtualization(), hypervisor: hypervisor() }
+pub fn cpu_info(smt_enabled: Option<bool>, smt_supported: Option<bool>) -> CpuInfo {
+    CpuInfo {
+        smt: Smt::detect(smt_enabled, smt_supported),
+        cache: caches(), base_mhz: base_clock(), max_mhz: boost_clock(),
+        virtualization: virtualization(), hypervisor: hypervisor(),
+    }
+}
+
+#[test]
+fn smt_state_requires_evidence_for_both_off_states() {
+    assert_eq!(Smt::detect(Some(true), None), Some(Smt::Enabled));
+    assert_eq!(Smt::detect(Some(true), Some(false)), Some(Smt::Enabled));
+    assert_eq!(Smt::detect(Some(false), Some(true)), Some(Smt::Disabled));
+    assert_eq!(Smt::detect(Some(false), Some(false)), Some(Smt::Unsupported));
+    assert_eq!(Smt::detect(Some(false), None), None);
+    assert_eq!(Smt::detect(None, Some(true)), None);
+}
+
+#[test]
+#[ignore = "read the running machine's core topology and firmware"]
+fn installed_smt() {
+    let cpu = super::cpu::Cpu::new();
+    let supported = super::smbios::hardware_info().smt_supported;
+    let info = cpu_info(cpu.smt_enabled, supported);
+    let siblings = cpu.smt.iter().filter(|&&s| s).count();
+    println!("{}: {} logical processors, {siblings} siblings in group zero, firmware support {supported:?}, SMT {:?}", cpu.name, cpu.cores.len(), info.smt);
+    if siblings > 0 { assert_eq!(info.smt, Some(Smt::Enabled)); }
 }
 
 #[test]
 #[ignore = "read the cache topology from the local Windows kernel"]
 fn installed_last_level_cache() {
-    let cpu = cpu_info();
+    let cpu = cpu_info(None, None);
     let bytes = cpu.last_level_cache().expect("Windows did not report cache sizes");
     println!("Windows cache levels in bytes: {:?}, LLC: {}", cpu.cache, crate::util::format_bytes(bytes));
     assert!(bytes > 0);

@@ -74,7 +74,7 @@ mod style_tests {
     fn memory_fold_preview() {
         use super::super::{Canvas, Color, Kind, MetricsData, Ui, memory_rows};
         let gib = |n: f64| (n * (1u64 << 30) as f64) as u64;
-        let mut m = MetricsData { mem_ecc: crate::metrics::smbios::memory_info().1, ..Default::default() };
+        let mut m = MetricsData { mem_ecc: crate::metrics::smbios::hardware_info().mem_ecc, ..Default::default() };
         m.mem.pct = 0.61;
         m.mem.used = gib(38.9);
         m.mem.total = m.mem.used + gib(24.9);
@@ -262,7 +262,7 @@ mod style_tests {
     fn memory_ecc_preview() {
         use super::super::{Kind, MetricsData};
         use crate::metrics::smbios;
-        let (modules, mem_ecc) = smbios::memory_info();
+        let smbios::HardwareInfo { mem_modules: modules, mem_ecc, .. } = smbios::hardware_info();
         let mut data = MetricsData {
             mem_summary: smbios::summary(&modules), mem_channels: smbios::channels(&modules),
             mem_ecc, top_n: 1, ..Default::default()

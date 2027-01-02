@@ -339,7 +339,7 @@ impl Metrics {
         }
         let battery_available = battery::read().is_some();
         let cpu_order: Vec<usize> = (0..cores).collect();
-        let (mem_modules, mem_ecc) = smbios::memory_info();
+        let smbios::HardwareInfo { mem_modules, mem_ecc, smt_supported } = smbios::hardware_info();
         let mem_summary = smbios::summary(&mem_modules);
         let mem_channels = smbios::channels(&mem_modules);
         let data = MetricsData {
@@ -360,7 +360,7 @@ impl Metrics {
             mem_channels,
             vram_total: gpu_dev.vram_total,
             top_n: top_n.max(1),
-            sys: SysDetails { cpu: sysinfo::cpu_info(), ..Default::default() },
+            sys: SysDetails { cpu: sysinfo::cpu_info(cpu.smt_enabled, smt_supported), ..Default::default() },
             gpu_available,
             npu_available: !npus.is_empty(),
             npus,

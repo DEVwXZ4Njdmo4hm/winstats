@@ -2,6 +2,7 @@
 //! the same source the classic Task Manager uses.
 
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessorPerformanceInformation};
+use windows::Win32::System::SystemServices::LTP_PC_SMT;
 use windows::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, GetSystemInfo, LOGICAL_PROCESSOR_RELATIONSHIP, RelationProcessorCore, RelationProcessorPackage, SYSTEM_INFO};
 
 #[repr(C)]
@@ -31,69 +32,102 @@ pub struct Cpu {
     /// true for a logical processor that is the second (or later) thread of a physical core:
     /// SMT / Hyper-Threading
     pub smt: Vec<bool>,
+    /// None when Windows did not return a complete core topology.
+    pub smt_enabled: Option<bool>,
 }
 
-/// SMT siblings via RelationProcessorCore: a logical CPU whose core already has an earlier one.
-fn smt_threads(n: usize) -> Vec<bool> {
-    let core = relation_ids(n, RelationProcessorCore, false);
-    (0..n).map(|i| (0..i).any(|j| core[j] == core[i])).collect()
+/// Read the Windows core records once for both the bar layout and the CPU card.
+/// The chart samples group zero, but SMT can be active in any processor group.
+struct Topology {
+    classes: Vec<u8>,
+    packages: Vec<u8>,
+    siblings: Vec<bool>,
+    smt_enabled: Option<bool>,
 }
 
-/// EfficiencyClass per logical CPU via GetLogicalProcessorInformationEx(RelationProcessorCore).
-fn efficiency_classes(n: usize) -> Vec<u8> {
-    relation_ids(n, RelationProcessorCore, true)
-}
+impl Topology {
+    fn new(n: usize) -> Self {
+        Self { classes: vec![0; n], packages: vec![0; n], siblings: vec![false; n], smt_enabled: None }
+    }
 
-/// Package (socket) index per logical CPU via RelationProcessorPackage.
-fn package_ids(n: usize) -> Vec<u8> {
-    relation_ids(n, RelationProcessorPackage, false)
-}
-
-/// Walks GetLogicalProcessorInformationEx for `relation`; per logical CPU stores either the
-/// EfficiencyClass byte of its entry (`use_class`) or the running index of the entry.
-fn relation_ids(n: usize, relation: LOGICAL_PROCESSOR_RELATIONSHIP, use_class: bool) -> Vec<u8> {
-    let mut classes = vec![0u8; n];
-    let mut len = 0u32;
-    unsafe {
-        let _ = GetLogicalProcessorInformationEx(relation, None, &mut len);
-        if len == 0 {
-            return classes;
-        }
-        let mut buf = vec![0u8; len as usize];
-        if GetLogicalProcessorInformationEx(relation, Some(buf.as_mut_ptr() as *mut _), &mut len).is_err() {
-            return classes;
-        }
-        let mut off = 0usize;
-        let mut entry: u8 = 0;
-        while off + 32 <= len as usize {
-            let size = u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap()) as usize;
-            if size == 0 {
-                break;
+    fn read(&mut self, kind: LOGICAL_PROCESSOR_RELATIONSHIP) {
+        let mut len = 0u32;
+        unsafe { let _ = GetLogicalProcessorInformationEx(kind, None, &mut len); }
+        if len == 0 { return; }
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        unsafe {
+            if GetLogicalProcessorInformationEx(kind, Some(buf.as_mut_ptr().cast()), &mut len).is_err() {
+                return;
             }
-            // PROCESSOR_RELATIONSHIP at +8: Flags u8, EfficiencyClass u8, Reserved[20], GroupCount u16, GroupMask[]
-            let class = if use_class { buf[off + 9] } else { entry };
-            entry = entry.wrapping_add(1);
-            let group_count = u16::from_le_bytes(buf[off + 30..off + 32].try_into().unwrap()) as usize;
-            for g in 0..group_count {
-                let ga = off + 32 + g * 16; // GROUP_AFFINITY { Mask: usize, Group: u16, Reserved: [u16; 3] }
-                if ga + 16 > len as usize {
-                    break;
-                }
-                let mask = u64::from_le_bytes(buf[ga..ga + 8].try_into().unwrap());
-                let group = u16::from_le_bytes(buf[ga + 8..ga + 10].try_into().unwrap());
-                if group != 0 {
-                    continue; // only the first processor group is sampled
-                }
-                for bit in 0..64 {
-                    if mask & (1u64 << bit) != 0 && bit < n {
-                        classes[bit] = class;
-                    }
-                }
+            // The variable-length records are 8-byte aligned on Windows x64.
+            let bytes = std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), size_of_val(buf.as_slice()));
+            if let Some(data) = bytes.get(..len as usize) {
+                self.parse(kind, data);
             }
-            off += size;
         }
     }
-    classes
+
+    fn parse(&mut self, kind: LOGICAL_PROCESSOR_RELATIONSHIP, mut bytes: &[u8]) {
+        // Stage group zero on the stack. A truncated later record must not
+        // leave half a core layout or a fictitious socket in the chart.
+        let cores = kind == RelationProcessorCore;
+        let mut ids = [0u8; 64];
+        let mut siblings = [false; 64];
+        let mut seen = 0u64;
+        let mut other_groups = false;
+        let mut entry = 0u8;
+        let mut enabled = false;
+        while !bytes.is_empty() {
+            // Header followed by PROCESSOR_RELATIONSHIP and its GROUP_AFFINITY array.
+            let Some(header) = bytes.first_chunk::<32>() else { return };
+            let size = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+            let groups = u16::from_le_bytes([header[30], header[31]]) as usize;
+            if header[..4] != kind.0.to_le_bytes() || groups == 0 || (cores && groups != 1)
+                || size < 32 + 16 * groups || size > bytes.len() {
+                return;
+            }
+            let (affinities, _) = bytes[32..32 + 16 * groups].as_chunks::<16>();
+            for affinity in affinities {
+                let mut mask = u64::from_le_bytes(affinity[..8].try_into().unwrap());
+                let group = u16::from_le_bytes([affinity[8], affinity[9]]);
+                if mask == 0 { return; }
+                if cores {
+                    enabled |= header[8] & LTP_PC_SMT as u8 != 0 || mask.count_ones() > 1;
+                }
+                if group != 0 {
+                    other_groups = true;
+                    continue;
+                }
+                if seen & mask != 0 { return; }
+                seen |= mask;
+                let first = mask.trailing_zeros();
+                while mask != 0 {
+                    let bit = mask.trailing_zeros();
+                    let i = bit as usize;
+                    if cores {
+                        ids[i] = header[9];
+                        siblings[i] = bit != first;
+                    } else {
+                        ids[i] = entry;
+                    }
+                    mask &= mask - 1;
+                }
+            }
+            entry = entry.saturating_add(1);
+            bytes = &bytes[size..];
+        }
+        // GetSystemInfo counts the caller's group. Only on a single-group
+        // system can we use that count to check group zero for missing cores.
+        let n = self.classes.len();
+        if seen == 0 || n > ids.len() || (!other_groups && seen.count_ones() as usize != n) { return; }
+        if cores {
+            self.classes.copy_from_slice(&ids[..n]);
+            self.siblings.copy_from_slice(&siblings[..n]);
+            self.smt_enabled = Some(enabled);
+        } else {
+            self.packages.copy_from_slice(&ids[..n]);
+        }
+    }
 }
 
 impl Cpu {
@@ -109,15 +143,19 @@ impl Cpu {
                 .unwrap_or_default()
         };
         let name = name_of(0);
-        let classes = efficiency_classes(n);
-        let packages = package_ids(n);
+        let mut topology = Topology::new(n);
+        topology.read(RelationProcessorCore);
+        topology.read(RelationProcessorPackage);
+        let Topology { classes, packages, siblings: smt, smt_enabled } = topology;
         // the registry keys follow the logical processor numbers: the first one of each package
         let sockets = packages.iter().cloned().max().map_or(1, |m| m as usize + 1);
         let socket_names = (0..sockets)
             .map(|p| packages.iter().position(|&x| x as usize == p).map(name_of).filter(|s| !s.is_empty()).unwrap_or_else(|| name.clone()))
             .collect();
-        let smt = smt_threads(n);
-        let mut c = Self { prev: vec![ProcPerf::default(); n], cores: vec![0.0; n], total: 0.0, system: 0.0, user: 0.0, name, socket_names, classes, packages, smt };
+        let mut c = Self {
+            prev: vec![ProcPerf::default(); n], cores: vec![0.0; n], total: 0.0, system: 0.0, user: 0.0,
+            name, socket_names, classes, packages, smt, smt_enabled,
+        };
         let _ = c.query(); // prime
         c
     }
@@ -172,5 +210,86 @@ impl Cpu {
             self.system = (sys_sum / total_sum).clamp(0.0, 1.0) as f32;
             self.user = (user_sum / total_sum).clamp(0.0, 1.0) as f32;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn relation(kind: LOGICAL_PROCESSOR_RELATIONSHIP, group: u16, mask: u64, class: u8) -> [u8; 48] {
+        let mut r = [0; 48];
+        r[..4].copy_from_slice(&kind.0.to_le_bytes());
+        r[4] = 48;
+        r[8] = u8::from(kind == RelationProcessorCore && mask.count_ones() > 1);
+        r[9] = class;
+        r[30] = 1;
+        r[32..40].copy_from_slice(&mask.to_le_bytes());
+        r[40..42].copy_from_slice(&group.to_le_bytes());
+        r
+    }
+
+    #[test]
+    fn smt_uses_all_groups_but_preserves_the_visible_core_order() {
+        let mut t = Topology::new(4);
+        let cores = [
+            relation(RelationProcessorCore, 0, 0b0101, 1),
+            relation(RelationProcessorCore, 0, 0b0010, 0),
+            relation(RelationProcessorCore, 0, 0b1000, 0),
+        ];
+        t.parse(RelationProcessorCore, cores.as_flattened());
+        t.parse(RelationProcessorPackage, &relation(RelationProcessorPackage, 0, 0b1111, 0));
+        assert_eq!(t.smt_enabled, Some(true));
+        assert_eq!(t.classes, [1, 0, 1, 0]);
+        assert_eq!(t.siblings, [false, false, true, false]);
+        assert_eq!(t.packages, [0; 4]);
+
+        let mut t = Topology::new(1);
+        let other_group = [relation(RelationProcessorCore, 0, 1, 0), relation(RelationProcessorCore, 1, 3, 1)];
+        t.parse(RelationProcessorCore, other_group.as_flattened());
+        assert_eq!(t.smt_enabled, Some(true));
+        assert_eq!(t.siblings, [false]);
+        assert_eq!(t.classes, [0]);
+    }
+
+    #[test]
+    fn missing_core_records_do_not_turn_zero_filled_ids_into_smt_siblings() {
+        let cores = [relation(RelationProcessorCore, 0, 1, 0), relation(RelationProcessorCore, 0, 2, 0)];
+        let mut t = Topology::new(2);
+        t.parse(RelationProcessorCore, cores.as_flattened());
+        assert_eq!(t.smt_enabled, Some(false));
+        for bytes in [&[][..], &cores.as_flattened()[..95], &[0; 48][..]] {
+            let mut t = Topology::new(2);
+            t.parse(RelationProcessorCore, bytes);
+            assert_eq!(t.smt_enabled, None);
+            assert_eq!(t.siblings, [false; 2]);
+        }
+    }
+
+    #[test]
+    fn incomplete_topology_never_publishes_partial_core_or_socket_data() {
+        let pair = relation(RelationProcessorCore, 0, 3, 1);
+        let single = relation(RelationProcessorCore, 0, 1, 0);
+        for bytes in [
+            single.to_vec(),
+            [pair, single].concat(),
+            [pair, single].as_flattened()[..95].to_vec(),
+        ] {
+            let mut t = Topology::new(2);
+            t.parse(RelationProcessorCore, &bytes);
+            assert_eq!(t.smt_enabled, None);
+            assert_eq!(t.siblings, [false; 2]);
+            assert_eq!(t.classes, [0; 2]);
+        }
+        let mut t = Topology::new(2);
+        t.parse(RelationProcessorCore, &pair);
+        let packages = [relation(RelationProcessorPackage, 0, 1, 0), relation(RelationProcessorPackage, 0, 2, 0)];
+        let mut truncated = packages.concat();
+        truncated.push(0);
+        t.parse(RelationProcessorPackage, &truncated);
+        assert_eq!(t.packages, [0; 2]);
+        assert_eq!(t.smt_enabled, Some(true));
+        t.parse(RelationProcessorPackage, packages.as_flattened());
+        assert_eq!(t.packages, [0, 1]);
     }
 }
