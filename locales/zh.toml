@@ -239,6 +239,7 @@ na = "无"
 
 [about]
 version = "版本 {v}"
+fonts = "使用 RobotoMono Nerd Font 和 HarmonyOS Sans SC"
 license = "MIT 许可证"
 
 [units]

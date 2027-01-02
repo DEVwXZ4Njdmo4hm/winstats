@@ -14,7 +14,7 @@ pub const AUTHOR: &str = "Oleksandr Zhabotynskyi";
 const MODIFIED_BY: &str = concat!("Modified by Capri XXI, Revision ", env!("WINSTATS_REVISION"));
 
 const W_DIP: f32 = 320.0;
-const H_DIP: f32 = 244.0;
+const H_DIP: f32 = 260.0;
 
 pub struct About {
     pub hwnd: HWND,
@@ -106,6 +106,9 @@ impl About {
         centred(&mut self.canvas, &format!("\u{00A9} {AUTHOR} {}", year()), lf, t.dim, &mut y);
         y += t.s(4.0);
         centred(&mut self.canvas, MODIFIED_BY, lf, t.text, &mut y);
+        y += t.s(4.0);
+        let fonts = FontSpec { px: t.s(10.0), ..lf };
+        centred(&mut self.canvas, &crate::i18n::t("about.fonts"), fonts, t.text, &mut y);
         y += t.s(10.0);
         centred(&mut self.canvas, &crate::i18n::t("about.license"), lf, t.dim, &mut y);
     }

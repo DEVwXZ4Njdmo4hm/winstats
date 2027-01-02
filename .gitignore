@@ -1,24 +1,33 @@
-# build output
-/target
-/dist
-/tmp
+# Note: it's a whitelist.
 
-# IDE / editor state
-.idea/
-.vs/
-.vscode/
-*.iml
-*.swp
-*~
+# Ignore everything at the repository root.
+/*
 
-# OS junk
-Thumbs.db
-desktop.ini
-.DS_Store
+# Project files
+!/.gitignore
+!/LICENSE
+!/README.md
+!/Cargo.toml
+!/Cargo.lock
+!/build.rs
+!/rust-toolchain.toml
 
-# local logs and scratch
-*.log
-*.tmp
+# Source and resources
+!/src/
+!/assets/
+!/docs/
+!/locales/
+!/3rd/
 
-# local notes and plans
-/internal
+# GitHub
+!/.github/
+
+# Cargo configuration
+!/.cargo/
+/.cargo/*
+!/.cargo/config.toml
+
+# Run configurations
+!/.run/
+/.run/*
+!/.run/winstats.run.xml

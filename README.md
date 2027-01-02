@@ -21,10 +21,10 @@ Originally written by Oleksandr Zhabotynskyi. Modified by Capri XXI. Licensed un
 
 This fork is built for Windows 10 and 11 (x64 only).
 
-Install both font families in Windows before you build this fork. The executable does not include them.
+Before running this modified version, install all four `.ttf` files in Windows, either from [`3rd/`](3rd/) or from another location of your choice. The fonts are not embedded in `winstats.exe`.
 
-- **RobotoMono Nerd Font** (Regular and SemiBold) provides text, numbers, and the disconnected adapter icon (`U+F098E`).
-- **HarmonyOS Sans SC** (Regular and Bold) is used for Han characters, Bopomofo, CJK punctuation, full-width characters, and symbols.
+- [**RobotoMono Nerd Font**](https://www.nerdfonts.com/font-downloads) (Regular and SemiBold) provides text, numbers, and the disconnected adapter icon (`U+F098E`).
+- [**HarmonyOS Sans SC**](https://developer.huawei.com/consumer/cn/design/resource-V1/) (Regular and Bold) is used for Han characters, Bopomofo, CJK punctuation, full-width characters, and symbols.
 
 ## Build from source
 

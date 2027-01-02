@@ -240,6 +240,7 @@ na = "n/a"
 
 [about]
 version = "Version {v}"
+fonts = "Uses RobotoMono Nerd Font & HarmonyOS Sans SC"
 license = "MIT License"
 
 [units]
