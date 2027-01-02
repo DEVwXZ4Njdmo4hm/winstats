@@ -1211,6 +1211,17 @@ unsafe extern "system" fn bar_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
 
 unsafe extern "system" fn about_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_SETCURSOR if (lparam.0 & 0xFFFF) as u32 == HTCLIENT => {
+            let mut pt = POINT::default();
+            if unsafe { GetCursorPos(&mut pt).is_ok() && ScreenToClient(hwnd, &mut pt).as_bool() }
+                && with_app(|app| app.about.target(pt.x, pt.y)).flatten().is_some()
+                && let Ok(hand) = unsafe { LoadCursorW(None, IDC_HAND) }
+            {
+                unsafe { SetCursor(Some(hand)) };
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_ACTIVATE => {
             if wparam.0 & 0xFFFF == 0 {
                 with_app(|app| app.about.hide());
@@ -1226,7 +1237,12 @@ unsafe extern "system" fn about_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            with_app(|app| app.about.click(x, y));
+            // Opening the browser can synchronously deactivate the window and re-enter with_app.
+            match with_app(|app| app.about.target(x, y)).flatten() {
+                Some(about::Action::Open(url)) => launch::open(std::ffi::OsStr::new(url)),
+                Some(about::Action::Close) => { with_app(|app| app.about.hide()); }
+                None => {}
+            }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

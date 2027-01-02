@@ -239,7 +239,10 @@ na = "无"
 
 [about]
 version = "版本 {v}"
-fonts = "使用 RobotoMono Nerd Font 和 HarmonyOS Sans SC"
+repository = "项目仓库"
+thanks = "感谢原作者 Oleksandr Zhabotynskyi · 派生自 "
+fonts = "界面字体 · "
+symbols = "符号字体 · "
 license = "MIT 许可证"
 
 [units]

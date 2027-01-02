@@ -240,7 +240,10 @@ na = "n/a"
 
 [about]
 version = "Version {v}"
-fonts = "Uses RobotoMono Nerd Font & HarmonyOS Sans SC"
+repository = "Repository"
+thanks = "Thanks to Oleksandr Zhabotynskyi · Forked from "
+fonts = "Fonts used · "
+symbols = "Symbols · "
 license = "MIT License"
 
 [units]

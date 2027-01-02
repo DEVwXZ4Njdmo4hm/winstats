@@ -1,11 +1,11 @@
-# winstats
+# winstats by Capri XXI
 
 > Version: 0.3.17+R2
 
 This is my personal fork of [mgvs/winstats](https://github.com/mgvs/winstats), based on [v0.3.17](https://github.com/mgvs/winstats/tree/v0.3.17).
 It also incorporates the Windows desktop changes from upstream PRs [#24](https://github.com/mgvs/winstats/pull/24), [#25](https://github.com/mgvs/winstats/pull/25), [#26](https://github.com/mgvs/winstats/pull/26), and [#27](https://github.com/mgvs/winstats/pull/27), plus the card-style popups from [#28](https://github.com/mgvs/winstats/pull/28).
 
-Originally written by Oleksandr Zhabotynskyi. Modified by Capri XXI. Licensed under the [MIT License](LICENSE).
+Thanks to Oleksandr Zhabotynskyi for creating the original winstats. This fork is licensed under the [MIT License](LICENSE).
 
 ## What I Modified
 
